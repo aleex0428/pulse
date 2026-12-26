@@ -25,6 +25,8 @@ struct PulseFx {
     float desat;   // colour drained at the edges, 0..1
     float grain;   // fatigue's grain, 0..1
     float dim;     // fatigue's dimming, 0..1
+    float hit_x;   // the side the flash comes from, -1 (left) .. +1 (right); with hit_y at 0 too, every edge
+    float hit_y;   // -1 (behind, the bottom) .. +1 (ahead, the top)
 };
 
 bool pulse_idle(PulseFx f)
@@ -101,9 +103,13 @@ float3 pulse_apply(float3 rgb, float2 uv, uint2 pixel, PulseFx f)
         rgb = lerp(rgb, rgb * float3(1.0f, 0.85f, 0.85f), top * 0.4f);
     }
 
-    // the impact's flash: white, strongest at the edges
-    if (f.flash > 0.001f)
-        rgb = lerp(rgb, PULSE_SPLAT3(max(1.0f, PULSE_LUMA(rgb))), f.flash * (0.35f + 0.4f * r));
+    // the impact's flash: white, strongest at the edges, and on the side the hit came from
+    if (f.flash > 0.001f) {
+        float from = saturate(length(float2(f.hit_x, f.hit_y)));
+        float across = (uv.x - 0.5f) * 2.0f * f.hit_x - (uv.y - 0.5f) * 2.0f * f.hit_y;
+        float side = lerp(1.0f, 1.25f * smoothstep(-0.2f, 0.9f, across), from);
+        rgb = lerp(rgb, PULSE_SPLAT3(max(1.0f, PULSE_LUMA(rgb))), saturate(f.flash * (0.35f + 0.4f * r) * side));
+    }
 
     return rgb;
 }

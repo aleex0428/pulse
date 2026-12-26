@@ -64,7 +64,7 @@ struct Date {
 SWOFTY_RECORD(Date, day, month)
 
 struct Track {
-    static constexpr Version version{1, 1};
+    static constexpr Version version{1, 5};
     std::string code;
     std::string name;
     Ref<Track> base;
@@ -76,11 +76,12 @@ struct Track {
     int corners = 0;
     float latitude = 0, longitude = 0;
     bool time_trial = false;
+    bool career_only = false;
     StatId stat_id = StatId::automatic;
     json::Value extra;
 };
 SWOFTY_RECORD(Track, code, name, base, slot, provides, names, files, length_metres, corners, latitude, longitude,
-              time_trial, stat_id)
+              time_trial, career_only, stat_id)
 
 struct TrackData {
     static constexpr Version version{1, 0};
@@ -99,8 +100,12 @@ struct TrackData {
 SWOFTY_RECORD(TrackData, track, data_set, laps, fuel, tyres, tyre_class, pit, safety_car, names, date)
 SWOFTY_RECORD_REGISTRY(TrackData, "track.data")
 
+// PackageTrack::tyres (1.1): the dry compounds a Grand Prix box runs on the track, each a physical compound as
+// TrackData::tyres names it or "softer" / "medium" / "harder" for the compound the track's own data runs in that
+// slot; an empty one keeps the track's own. The core writes them at the box press and the session load and puts
+// them back when the box is left.
 struct PackageTrack {
-    static constexpr Version version{1, 0};
+    static constexpr Version version{1, 1};
     Ref<content::Package> package;
     Ref<Track> track;
     Ref<Venue> venue;
@@ -109,13 +114,14 @@ struct PackageTrack {
     Ref<Layer> world;
     std::optional<int> laps;
     std::optional<Fuel> fuel;
+    std::optional<Tyres> tyres;
     Ref<tyres::Class> tyre_class;
     std::optional<Pit> pit;
     std::optional<TrackNames> names;
     std::optional<Date> date;
     json::Value extra;
 };
-SWOFTY_RECORD(PackageTrack, package, track, venue, offered, order, world, laps, fuel, tyre_class, pit, names, date)
+SWOFTY_RECORD(PackageTrack, package, track, venue, offered, order, world, laps, fuel, tyres, tyre_class, pit, names, date)
 SWOFTY_RECORD_REGISTRY(PackageTrack, "track.per_package")
 
 // One box's own trackside sponsor boards: a folder of .dds and .png files named like the stock shared sponsor

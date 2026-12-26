@@ -195,6 +195,18 @@ void fatigue_and_impact()
     f.flash = 1;
     out = render(f);
     check(brightness(out, 0.02f, 0.5f) > brightness(g_img, 0.02f, 0.5f), "the flash brightens");
+    // 0.2.0: a hit has a side
+    auto gain = [&](float u, float v) { return brightness(out, u, v) - brightness(g_img, u, v); };
+    f.hit_x = -1;
+    out = render(f);
+    check(gain(0.03f, 0.5f) > 0.1f && gain(0.97f, 0.5f) < 0.01f, "hit on the left: the left edge flashes", gain(0.97f, 0.5f));
+    f.hit_x = 1;
+    out = render(f);
+    check(gain(0.97f, 0.5f) > 0.05f && gain(0.03f, 0.5f) < 0.01f, "hit on the right: the right edge");
+    f.hit_x = 0;
+    f.hit_y = 1;
+    out = render(f);
+    check(gain(0.5f, 0.03f) > 0.1f && gain(0.5f, 0.97f) < 0.01f, "hit ahead: the top edge");
     f = none();
     f.blur = 1;
     out = render(f);
@@ -218,6 +230,8 @@ void in_range()
         f.desat = u(rng);
         f.grain = u(rng);
         f.dim = u(rng);
+        f.hit_x = u(rng) * 2 - 1;
+        f.hit_y = u(rng) * 2 - 1;
         for (const float3 &c : render(f))
             ok = ok && std::isfinite(c.x) && std::isfinite(c.y) && std::isfinite(c.z) && c.x >= -0.001f &&
                  c.y >= -0.001f && c.z >= -0.001f && c.x < 2 && c.y < 2 && c.z < 2;

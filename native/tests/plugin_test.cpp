@@ -21,6 +21,7 @@
 #include <swofty/fake_live.hpp>
 #include <swofty/hud_slot.hpp>
 
+#include "../src/seen_line.hpp"
 #include "../src/session.hpp"
 
 #include <cmath>
@@ -279,7 +280,7 @@ void race()
     float before = g.me().bpm;
     g.session.collision(0, 1, false);
     g.drive(0.05f);
-    check(g.fx.back().flash > 0.3f && g.fx.back().blur > 0.3f, "contact: the flash and the blur",
+    check(g.fx.back().flash > 0.2f && g.fx.back().blur > 0.3f, "contact: the flash and the blur",
           g.fx.back().flash);
     g.drive(1.5f);
     check(g.fx.back().flash == 0, "the flash is brief");
@@ -837,18 +838,18 @@ void hud_and_slots()
     }
     namespace hs = swofty::hud_slot;
     // the same as hud/slots.json
-    const hs::Slot monitor{"monitor", "PULSE monitor", 0.03f, 0.70f, 0.1656f, 0.1037f, hs::Anchor::bottom_left};
-    const hs::Slot card{"card", "PULSE card", 0.34375f, 0.06f, 0.3125f, 0.1222f, hs::Anchor::top};
+    const hs::Slot monitor{"monitor", "PULSE monitor", 0.0302f, 0.6926f, 0.13125f, 0.08148f, hs::Anchor::bottom_left};
+    const hs::Slot card{"card", "PULSE card", 0.36458f, 0.037f, 0.27083f, 0.06852f, hs::Anchor::top};
     SwoftyHudSlotState none{};
     hs::Placement at = hs::place(monitor, none, 1920, 1080);
-    check(std::fabs(at.x - 57.6f) < 0.5f && std::fabs(at.y - 756) < 0.5f && std::fabs(at.w - 318) < 0.5f &&
-              std::fabs(at.h - 112) < 0.5f && at.visible && !at.live,
-          "monitor slot, no core: its default box, 318 x 112 at 1080p, bottom left");
+    check(std::fabs(at.x - 58) < 0.5f && std::fabs(at.y - 748) < 0.5f && std::fabs(at.w - 252) < 0.5f &&
+              std::fabs(at.h - 88) < 0.5f && at.visible && !at.live,
+          "monitor slot, no core: its default box, 252 x 88 at 1080p, bottom left");
     at = hs::place(monitor, none, 3840, 2160);
-    check(std::fabs(at.h - 224) < 1 && std::fabs(at.y - 1512) < 1, "monitor slot at 4K: twice the size, same place");
+    check(std::fabs(at.h - 176) < 1 && std::fabs(at.y - 1496) < 1, "monitor slot at 4K: twice the size, same place");
     hs::Placement c = hs::place(card, none, 1920, 1080);
-    check(std::fabs(c.x + c.w / 2 - 960) < 0.5f && std::fabs(c.w - 600) < 0.5f && std::fabs(c.h - 132) < 0.5f,
-          "card slot, no core: 600 x 132, centred at the top");
+    check(std::fabs(c.x + c.w / 2 - 960) < 0.5f && std::fabs(c.w - 520) < 0.5f && std::fabs(c.h - 74) < 0.5f,
+          "card slot, no core: 520 x 74, centred at the top");
     // the player moved it to the top right and made it 1.5 times bigger
     SwoftyHudSlotState moved{};
     moved.found = 1;
@@ -860,7 +861,7 @@ void hud_and_slots()
     moved.x = ux + 16.0f;
     moved.y = uy + 6.0f;
     at = hs::place(monitor, moved, 1920, 1080);
-    check(at.live && std::fabs(at.h - 168) < 0.5f && at.x > 1400 && at.y < 300,
+    check(at.live && std::fabs(at.h - 132) < 0.5f && at.x > 1400 && at.y < 300,
           "the player's place and scale: top right, 1.5 times bigger");
     moved.enabled = 0;
     check(!hs::place(monitor, moved, 1920, 1080).visible, "switched off in the editor: not drawn");
@@ -880,6 +881,21 @@ void hud_and_slots()
           "editor open: the selection box the player drags");
 }
 
+// the in-game test's "seen" line (tools/humo.py): once per session, only after a real draw
+void seen_line()
+{
+    pulse::SeenLine seen;
+    check(!seen.take(), "seen: nothing before a draw");
+    seen.mark();
+    check(seen.take(), "seen: the first draw is logged");
+    seen.mark();
+    check(!seen.take(), "seen: only once per session");
+    seen.reset();
+    check(!seen.take(), "seen: a new session waits for its own draw");
+    seen.mark();
+    check(seen.take(), "seen: and logs it again");
+}
+
 void badges()
 {
     check(team_of_badge("ferrari_2026") == "FERRARI", "badge: ferrari_2026");
@@ -892,6 +908,366 @@ void badges()
     check(kind_of_type(3) == Kind::practice && kind_of_type(8) == Kind::qualifying && kind_of_type(12) == Kind::qualifying &&
               kind_of_type(16) == Kind::race && kind_of_type(18) == Kind::time_trial,
           "session types");
+}
+
+// ---- 0.2.0 ----
+
+// the launcher's weather over the fake live state (it has none of its own)
+float g_water = -1;
+SwoftyLive g_live_table;
+int t_weather(SwoftyLiveWeather *out)
+{
+    *out = SwoftyLiveWeather{};
+    if (g_water < 0)
+        return SWOFTY_ASSET_UNAVAILABLE;
+    out->have = SWOFTY_LIVE_WEATHER_HAVE_TRACK_WETNESS;
+    out->track_wetness = g_water;
+    return SWOFTY_ASSET_OK;
+}
+
+// every car driving along +z, with the world's speed as the game gives it
+void straight(Grid &g, float speed)
+{
+    for (int v = 0; v < g.n; v++) {
+        auto &c = g.live.car(uint32_t(v));
+        c.have |= SWOFTY_LIVE_HAVE_WORLD;
+        c.world_pos[0] = 0;
+        c.world_pos[1] = 0;
+        c.world_pos[2] = g.total(v);
+        c.world_vel[0] = c.world_vel[1] = 0;
+        c.world_vel[2] = speed;
+    }
+}
+
+void hud(Grid &g, bool shown, uint8_t by = 0)
+{
+    auto &s = g.live.session();
+    s.have |= SWOFTY_LIVE_SHAVE_HUD;
+    s.hud_visible = shown;
+    s.hud_hidden_by = by;
+}
+
+void highlights()
+{
+    Grid g(15);
+    hud(g, false, SWOFTY_LIVE_HUD_REPLAY);
+    g.drive(0.04f, 0); // a normal session passes through a replay for an instant as it loads
+    hud(g, true);
+    g.drive(5, 0);
+    g.session.race_start();
+    g.drive(60);
+    // a flashback: the replay is part of the race
+    float bpm = g.me().bpm;
+    hud(g, false, SWOFTY_LIVE_HUD_REPLAY);
+    g.drive(2);
+    check(g.session.heart(0) && std::fabs(g.me().bpm - bpm) < 25 && g.session.view().live, "a flashback's replay: still the race");
+    hud(g, true);
+    g.live.car(0).result_status = 3;
+    g.drive(2);
+    check(g.session.view().report.show, "the flag: the race's report");
+    g.drive(20);
+    // View Highlights: the race closes as a restart and is played back in a session of its own
+    g.session.session_end(1);
+    g.live.car(0).result_status = 2;
+    g.live.session().generation++;
+    g.session.session_start();
+    hud(g, false, SWOFTY_LIVE_HUD_REPLAY);
+    g.drive(1, 0);
+    g.session.race_start();
+    size_t sent = g.fx.size();
+    g.session.contacts().put(0, {30, 0, 1, 1});
+    g.drive(60);
+    g.session.collision(0, 1, false);
+    check(!g.session.view().live && !g.session.heart(0), "the highlights: no monitor, no heart");
+    bool woke = false;
+    for (size_t i = sent; i < g.fx.size(); i++)
+        woke = woke || g.fx[i].active > 0;
+    check(!woke, "the highlights: no effect");
+    g.session.session_end(0);
+    g.menus(1);
+    check(!g.session.view().report.show, "after the highlights: no made-up report");
+
+    // a saved race, picked up again: a replay first, then somebody drives, and nobody saw its lights
+    Grid s(15);
+    for (int v = 0; v < s.n; v++)
+        s.live.car(uint32_t(v)).lap += 7;
+    hud(s, false, SWOFTY_LIVE_HUD_REPLAY);
+    s.drive(3, 0);
+    check(!s.session.view().live, "a saved race loading: nothing yet");
+    hud(s, true);
+    s.drive(40);
+    check(s.session.view().live && s.session.phase() == Phase::attempt, "a saved race: it is a race, not a grid");
+    s.session.session_end(0);
+    s.menus(1);
+    check(s.session.view().report.show, "and it has its report");
+}
+
+void walls()
+{
+    auto racing = [](Grid &g) {
+        g.drive(5, 0);
+        g.session.race_start();
+        g.spread();
+        straight(g, 70);
+        g.fixed_g = true;
+        g.drive(60);
+    };
+    {
+        // 18 m/s into a wall on one side, and the wall takes them
+        Grid g(15);
+        racing(g);
+        const int spikes = g.me().stats.spikes;
+        const float bpm = g.me().bpm;
+        g.session.contacts().put(0, {18, 1, 0, SWOFTY_MATERIAL('S', 'C', 'O', 'N')});
+        g.live.car(0).world_vel[0] = -17;
+        g.drive(1.0f / 60);
+        check(g.fx.back().flash > 0.4f && g.fx.back().blur > 0.4f, "a wall: the flash at once", g.fx.back().flash);
+        g.drive(3);
+        check(g.me().stats.spikes == spikes + 1 && g.me().spike_cause == Cause::wall, "a wall: one spike, called a wall", g.me().stats.spikes - spikes);
+        check(g.me().bpm > bpm + 12, "a crash: the heart jumps", g.me().bpm - bpm);
+    }
+    {
+        // a board at 70 m/s: the car hardly notices
+        Grid g(15);
+        racing(g);
+        const int spikes = g.me().stats.spikes;
+        g.session.contacts().put(0, {70, 0, 1, SWOFTY_MATERIAL('S', 'P', 'L', 'A')});
+        g.live.car(0).world_vel[2] = 69;
+        g.drive(1);
+        check(g.me().stats.spikes == spikes, "a polystyrene board at 250 km/h: nothing", g.me().stats.spikes - spikes);
+    }
+    {
+        // a scrape that turns into a crash is one incident
+        Grid g(15);
+        racing(g);
+        g.session.contacts().put(0, {3, 1, 0, 1});
+        g.live.car(0).world_vel[0] = -3;
+        g.drive(0.5f);
+        const float calm = g.me().adrenaline;
+        g.session.contacts().put(0, {20, 1, 0, 1});
+        g.live.car(0).world_vel[0] = -24;
+        g.drive(0.1f);
+        check(g.me().adrenaline > calm + 0.5f && g.me().adrenaline < 0.85f, "a touch, then a crash: the difference is added", g.me().adrenaline);
+        g.drive(0.5f);
+        g.live.car(0).result_status = 3;
+        g.drive(0.1f);
+        check(g.session.view().report.hits == 1, "and it is one hit in the report", g.session.view().report.hits);
+        // the line: the whole race, with that peak
+        const Report r = g.session.view().report;
+        float top = 0;
+        for (const TracePoint &p : r.trace)
+            top = std::max(top, p.bpm);
+        check(r.trace.size() >= 28 && r.trace.size() <= 34, "the report's line: a point every two seconds", double(r.trace.size()));
+        check(top <= r.peak + 0.1f && top > r.peak - 6, "the line's top is the peak", top - r.peak);
+    }
+    {
+        // a flashback before a crash: it never happened, not in the report either
+        Grid g(15);
+        racing(g);
+        const float peak = g.me().stats.peak;
+        g.drive(20);
+        const float bpm = g.me().bpm;
+        g.session.contacts().put(0, {30, 1, 0, 1});
+        g.live.car(0).world_vel[0] = -28;
+        g.drive(3);
+        g.live.car(0).world_vel[0] = 0;
+        g.rewind(400);
+        g.drive(0.5f);
+        check(g.me().stats.peak <= peak + 0.1f || g.me().stats.peak < bpm + 4, "a flashback: the peak goes back", g.me().stats.peak - bpm);
+        check(g.me().bpm < bpm + 6, "a flashback: the heart too", g.me().bpm - bpm);
+        g.live.car(0).result_status = 3;
+        g.drive(0.1f);
+        const Report r = g.session.view().report;
+        float top = 0;
+        for (size_t i = r.trace.size() / 2; i < r.trace.size(); i++)
+            top = std::max(top, r.trace[i].bpm);
+        check(r.hits == 0 && top < bpm + 8, "a flashback: no hit and no peak in the report", top - bpm);
+    }
+    {
+        // the same board while braking for the corner, from the air alone to the hardest stop
+        for (float g_brake : {0.0f, 12.0f, 25.0f, 45.0f}) {
+            for (int fps : {30, 60, 144}) {
+                Grid g(15);
+                racing(g);
+                const int spikes = g.me().stats.spikes;
+                g.live.car(0).brake = g_brake > 15 ? 1.0f : 0.0f;
+                g.live.car(0).have |= SWOFTY_LIVE_HAVE_PEDALS;
+                g.live.car(0).world_vel[2] = 80;
+                g.drive(1.0f / fps, 80, false, 1.0f / fps);
+                g.session.contacts().put(0, {80, 0, 1, SWOFTY_MATERIAL('S', 'P', 'L', 'A')});
+                for (int i = 0; i < fps; i++) {
+                    g.live.car(0).world_vel[2] -= g_brake / fps;
+                    g.drive(1.0f / fps, g.live.car(0).world_vel[2], false, 1.0f / fps);
+                }
+                check(g.me().stats.spikes == spikes, "a board while braking is no hit", g_brake);
+            }
+        }
+    }
+    {
+        // a brush along the side, then the wall head on
+        Grid g(15);
+        racing(g);
+        g.session.contacts().put(0, {2, 1, 0, 1});
+        g.live.car(0).world_vel[0] = -1.5f;
+        g.drive(0.05f);
+        g.session.contacts().put(0, {60, 0, 1, 1});
+        g.live.car(0).world_vel[2] = -4; // it bounces back
+        g.drive(1.0f / 60);
+        check(g.me().adrenaline > 0.7f, "a brush and then a crash: a crash", g.me().adrenaline);
+        check(g.fx.back().hit_y > 0.9f, "and it comes from ahead, though the car bounces back", g.fx.back().hit_y);
+        // a flashback, and the very same crash again
+        g.drive(0.5f);
+        g.rewind(120);
+        g.live.car(0).world_vel[2] = 70;
+        g.drive(0.2f);
+        const float calm = g.me().adrenaline;
+        check(calm < 0.3f, "the flashback took it back", calm);
+        g.session.contacts().put(0, {60, 0, 1, 1});
+        g.live.car(0).world_vel[2] = 5;
+        g.drive(0.1f);
+        check(g.me().adrenaline > calm + 0.6f, "the same crash again half a second later counts", g.me().adrenaline);
+        // and the crash that ends the race is in its report, though the car is out on the same frame
+        g.drive(5);
+        g.live.car(0).world_vel[2] = 70;
+        g.drive(0.2f);
+        g.session.contacts().put(0, {60, 0, 1, 1});
+        g.live.car(0).world_vel[2] = 0;
+        g.live.car(0).result_status = 7;
+        g.drive(0.1f);
+        const Report r = g.session.view().report;
+        check(r.show && r.hits == 2, "the crash that ends the race is in its report", r.hits);
+        float top = 0;
+        for (const TracePoint &p : r.trace)
+            top = std::max(top, p.bpm);
+        check(std::fabs(top - r.peak) < 1, "the line and the peak agree", top - r.peak);
+    }
+    {
+        // a flashback in small steps, as in a slow corner, to between a touch and the crash it became
+        Grid g(15);
+        racing(g);
+        const int hits = g.session.view().report.hits;
+        g.session.contacts().put(0, {3, 1, 0, 1});
+        g.live.car(0).world_vel[0] = -3;
+        g.drive(1.5f, 30);
+        g.live.car(0).world_vel[0] = 0;
+        g.drive(0.3f, 30);
+        g.session.contacts().put(0, {40, 1, 0, 1});
+        g.live.car(0).world_vel[0] = -38;
+        g.drive(0.5f, 30);
+        g.live.car(0).world_vel[0] = 0;
+        for (int i = 0; i < 5; i++) {
+            g.rewind(8);
+            g.drive(0.1f, 0);
+        }
+        g.drive(1, 30);
+        g.live.car(0).result_status = 3;
+        g.drive(0.1f);
+        check(hits == 0 && g.session.view().report.hits == 0, "small steps: the crash is gone, the touch stays a touch", g.session.view().report.hits);
+    }
+    {
+        // two cars: a rub and a shunt
+        float spike[2];
+        for (int hard = 0; hard < 2; hard++) {
+            Grid g(15);
+            racing(g);
+            g.place(1, 6);
+            straight(g, 70);
+            g.live.car(1).world_vel[2] = hard ? 50.0f : 69.0f;
+            g.drive(1.0f / 60);
+            const float before = g.me().adrenaline;
+            g.session.collision(0, 1, false);
+            spike[hard] = g.me().adrenaline - before;
+        }
+        check(spike[0] > 0.05f && spike[0] < 0.25f && spike[1] > 0.6f, "a rub between two cars is not a shunt", spike[0]);
+    }
+}
+
+void rain_and_breath()
+{
+    float bpm[2], tired[2];
+    for (int wet = 0; wet < 2; wet++) {
+        Grid g(15);
+        g_live_table = *swofty::live::detail::table();
+        g_live_table.weather = t_weather;
+        g_live_table.version = std::max(g_live_table.version, 8u);
+        g_live_table.wide = nullptr;
+        swofty::live::detail::set_table(&g_live_table);
+        g_water = wet ? 0.8f : 0.05f;
+        g.drive(5, 0);
+        g.session.race_start();
+        g.spread();
+        g.drive(240);
+        bpm[wet] = g.me().bpm;
+        tired[wet] = g.me().fatigue;
+        g_water = -1;
+    }
+    check(bpm[1] > bpm[0] + 6 && bpm[1] < bpm[0] + 11, "a wet track: some eight beats more", bpm[1] - bpm[0]);
+    check(tired[1] > tired[0] * 1.2f, "a wet track tires more", tired[1] / tired[0]);
+    {
+        Grid g(15);
+        g.fixed_g = true;
+        g.drive(5, 0);
+        check(g.session.breathe() == Breath::Answer::ok, "on the grid too");
+        g.session.race_start();
+        g.spread();
+        g.drive(120);
+        g.place(1, -30);
+        g.drive(6); // under pressure, but not on top of you
+        g.spread();
+        g.drive(0.1f);
+        const float before = g.me().bpm;
+        check(g.session.breathe() == Breath::Answer::ok, "a breath on the straight");
+        g.drive(Breath::kSeconds - 1);
+        check(g.session.view().breathing && g.session.view().breath > 0.8f, "the monitor says so");
+        g.drive(1);
+        const float drop = before - g.me().bpm;
+        check(drop > 9 && drop < 22, "ten seconds later: a dozen beats fewer", drop);
+        g.drive(20);
+        check(g.session.breathe() == Breath::Answer::wait, "too soon for another");
+        g.live.set_watched(4);
+        g.drive(0.1f);
+        check(g.session.breathe() == Breath::Answer::not_now, "watching another car: not yours to calm");
+    }
+}
+
+void names()
+{
+    check(upper("P\xC3\xA9rez") == "P\xC3\x89REZ" && upper("H\xC3\xBClkenberg") == "H\xC3\x9CLKENBERG" && upper("\xC5\xA0iroky \xC4\x8D") == "\xC5\xA0IROKY \xC4\x8C", "capitals with their accents");
+    check(surname("MAX VERSTAPPEN") == "VERSTAPPEN" && surname("NYCK DE VRIES") == "DE VRIES" && surname("ANDREA KIMI ANTONELLI") == "ANTONELLI" && surname("ZHOU") == "ZHOU", "surnames");
+}
+
+void talk()
+{
+    std::vector<std::string> said;
+    bool taken = true;
+    Grid g(15);
+    hud(g, true);
+    g.session.set_talk([&](const char *t) { said.push_back(t); return taken; });
+    g.drive(10, 0);
+    check(said.size() == 1, "on the grid the engineer says a word", double(said.size()));
+    g.session.race_start();
+    g.spread();
+    straight(g, 70);
+    g.fixed_g = true;
+    g.drive(60);
+    g.session.contacts().put(0, {30, 1, 0, 1});
+    g.live.car(0).world_vel[0] = -28;
+    g.drive(6);
+    check(said.size() == 2, "after a crash, another", double(said.size()));
+    g.session.radio_busy(15);
+    g.live.car(0).result_status = 3;
+    g.drive(10);
+    check(said.size() == 2, "somebody else is on the radio: he waits");
+    g.drive(12);
+    check(said.size() == 3, "then the flag's", double(said.size()));
+    Settings off;
+    off.engineer = false;
+    Grid q(15, 20, off);
+    hud(q, true);
+    said.clear();
+    q.session.set_talk([&](const char *t) { said.push_back(t); return true; });
+    q.drive(10, 0);
+    check(said.empty(), "switched off: silence");
 }
 
 } // namespace
@@ -916,6 +1292,12 @@ int main(int argc, char **argv)
     time_trial();
     hud_and_slots();
     badges();
+    seen_line();
+    highlights();
+    walls();
+    rain_and_breath();
+    talk();
+    names();
     if (g_failed) {
         std::printf("plugin_test: %d of %d checks FAILED\n", g_failed, g_checks);
         return 1;

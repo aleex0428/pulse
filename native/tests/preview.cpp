@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
-// Draws PULSE's overlay into SVG files without the game: the monitor in each zone, corner and size, the DRIVER
-// BIOMETRICS card and the PULSE REPORT. tools\render_svgs.py turns the SVG files into PNG.
+// Draws PULSE's overlay into SVG files without the game: the monitor in each state, the card, the PULSE REPORT (its line
+// comes from made-up races played by the real session), on several screens, and the whole paint() with the game's HUD
+// editor open. tools\render_svgs.py turns the SVG files into PNG.
 //
 //   preview.exe <out dir>
 #include "svg_writer.hpp"
@@ -9,11 +10,15 @@
 
 #include <cstdio>
 #include <filesystem>
+#include <random>
 
 using namespace pulse;
 namespace mon = pulse::monitor;
+namespace hs = swofty::hud_slot;
 
 namespace {
+
+std::filesystem::path g_dir;
 
 View view_at(float bpm, float fatigue, float clock)
 {
@@ -25,7 +30,7 @@ View view_at(float bpm, float fatigue, float clock)
     v.fatigue = fatigue;
     v.clock = clock;
     v.signal = true;
-    v.phase_beat = 0.08f; // just after the R spike: the trace's head on its way down
+    v.phase_beat = 0.35f;
     v.subject = "YOU";
     return v;
 }
@@ -41,62 +46,132 @@ CardSide side(const char *label, int pos, float bpm, float phase)
     return s;
 }
 
-// A mock-up of F1 25's own HUD (where its pieces usually sit, at 16:9), to see what the monitor and the card keep
-// clear of. Grey boxes, not the game's art.
-void hud_mockup(float w, float h)
+Card card(const char *title, CardSide you, CardSide rival)
 {
-    namespace ov = swofty::overlay;
-    float k = std::min(w / 1920, h / 1080);
-    ov::Rect safe = ov::safe_area(nullptr);
+    Card c;
+    c.show = true;
+    c.age = 3;
+    c.title = title;
+    c.you = std::move(you);
+    c.rival = std::move(rival);
+    return c;
+}
+
+// The game's own HUD, about where its pieces sit at 16:9. Grey boxes, not the game's art.
+void hud_mockup()
+{
+    const float w = preview::W, h = preview::H, k = std::min(w / 1920, h / 1080);
     auto box = [&](float x, float y, float bw, float bh, const char *label) {
-        ov::rect(nullptr, x, y, bw, bh, 0x8090A030);
-        ov::rect_outline(nullptr, x, y, bw, bh, 1, 0xB0C0D070);
-        ov::text(nullptr, x + bw / 2, y + bh / 2, mon::ts(14 * k, 0xC8D2DCB0, ov::align::center | ov::align::middle, 2 * k),
-                 label);
+        ov::rect_rounded(nullptr, x, y, bw, bh, 6 * k, 0x00000073);
+        ov::text(nullptr, x + bw / 2, y + bh / 2, mon::ts(14 * k, 0xFFFFFF73, mon::at::centre), label);
     };
-    float cx = safe.x + safe.w / 2;
-    box(safe.x, safe.y, 250 * k, 70 * k, "POS / LAP");
-    box(safe.x, safe.y + 120 * k, 250 * k, 470 * k, "TIMING TOWER");
-    box(safe.x + safe.w - 230 * k, safe.y, 230 * k, 230 * k, "MINI MAP");
-    box(cx - 230 * k, safe.y + safe.h - 150 * k, 460 * k, 150 * k, "MFD");
-    box(safe.x + safe.w - 330 * k, safe.y + safe.h - 160 * k, 330 * k, 160 * k, "REVS / SPEED / ERS");
-    box(cx - 150 * k, safe.y + 300 * k, 300 * k, 50 * k, "GAME MESSAGES");
+    box(58 * k, 60 * k, 250 * k, 640 * k, "TIMING TOWER");
+    box(58 * k, h - 230 * k, 200 * k, 180 * k, "MAP");
+    box(w - 360 * k, h - 230 * k, 300 * k, 180 * k, "DASH");
 }
 
-void monitor_shot(const std::filesystem::path &file, float w, float h, const View &v, mon::Corner corner,
-                  float size = 1.0f, const Card *card = nullptr, bool hud = false)
+struct Shot {
+    const char *name;
+    float w = 1920, h = 1080;
+    bool hud = true;
+};
+
+void save(const Shot &s)
 {
-    preview::W = w;
-    preview::H = h;
-    preview::begin();
-    if (hud)
-        hud_mockup(w, h);
-    mon::g_size = size;
-    bool compact = mon::compact_for(h);
-    float k = std::min(w / 1920, h / 1080) * size;
-    float x = 0, y = 0;
-    mon::monitor_at(nullptr, corner, k, &x, &y, compact);
-    mon::draw_monitor(nullptr, v, x, y, k, compact);
-    if (card)
-        mon::draw_card(nullptr, *card, w, h, k, v.clock);
-    mon::g_size = 1.0f;
-    preview::save(file);
-    std::printf("  %s\n", file.filename().string().c_str());
+    preview::save(g_dir / (std::string(s.name) + ".svg"));
+    std::printf("  %s\n", s.name);
 }
 
-void report_shot(const std::filesystem::path &file, const Report &r, bool pad = false, float w = 1920, float h = 1080,
-                 mon::ReportAt at = mon::ReportAt::left, bool hud = false)
+void begin(const Shot &s)
 {
-    preview::W = w;
-    preview::H = h;
+    preview::W = s.w;
+    preview::H = s.h;
     preview::begin();
-    if (hud)
-        hud_mockup(w, h);
-    mon::g_report_at = int(at);
-    mon::draw_report(nullptr, r, w, h, std::min(w / 1920, h / 1080), 5, pad);
-    mon::g_report_at = int(mon::ReportAt::left);
-    preview::save(file);
-    std::printf("  %s\n", file.filename().string().c_str());
+    if (s.hud)
+        hud_mockup();
+}
+
+hs::Placement place(const hs::Slot &s, float size = 1)
+{
+    SwoftyHudSlotState none{};
+    hs::Placement at = hs::place(s, none, preview::W, preview::H);
+    at.y += at.h * (1 - size) * (s.anchor == hs::Anchor::bottom_left);
+    at.w *= size, at.h *= size;
+    return at;
+}
+
+void race_shot(const Shot &s, const View &v, const Card *c = nullptr, float size = 1)
+{
+    begin(s);
+    mon::draw_monitor_in(nullptr, v, place(mon::kMonitorSlot, size), s.w, s.h);
+    if (c)
+        mon::draw_card_in(nullptr, *c, place(mon::kCardSlot, size), s.w, s.h, v.clock);
+    save(s);
+}
+
+void report_shot(const Shot &s, const Report &r, mon::ReportAt where = mon::ReportAt::left, bool pad = false)
+{
+    begin(s);
+    mon::g_report_at = int(where);
+    float x = 0, y = 0, k = 1;
+    mon::report_box(nullptr, s.w, s.h, &x, &y, &k);
+    mon::draw_report(nullptr, r, x, y, k, pad ? "" : "Esc");
+    save(s);
+}
+
+// A session's heart, from the model itself: `laps` of 85 s, a safety car, a crash.
+Report played(Kind kind, int laps, bool crash, bool sc, unsigned seed)
+{
+    Heart h;
+    Trace t;
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> u(0, 1);
+    reset(h, kind, seed);
+    if (kind == Kind::race)
+        lights_out(h);
+    float gap = 1, clock = 0;
+    const float dt = 0.1f, total = float(laps) * 85;
+    Report r;
+    for (; clock < total; clock += dt) {
+        const int lap = int(clock / 85);
+        const bool slow = sc && lap >= laps * 6 / 10 && lap < laps * 6 / 10 + 2;
+        if (crash && std::fabs(clock - total * 0.42f) < dt / 2)
+            spike(h, 0.8f, Cause::wall);
+        gap = std::clamp(gap + (u(rng) - 0.5f) * 0.12f, 0.25f, 1.9f);
+        Inputs in;
+        in.dt = dt;
+        in.kind = kind;
+        in.known = in.have_g = in.have_pedals = in.count = true;
+        const float c = std::sin(clock * 0.7f);
+        in.speed = slow ? 35 : 65 - 20 * c;
+        in.g_lat = slow ? 0.5f : 2.6f * std::max(0.0f, c);
+        in.position = 4;
+        in.behind_s = kind == Kind::race ? gap : -1;
+        in.safety_car = slow;
+        const float before = h.stats.peak;
+        update(h, in);
+        if (h.stats.peak > before) {
+            char b[40];
+            std::snprintf(b, sizeof b, "LAP %d \xC2\xB7 TURN %d", lap + 1, 1 + int(std::fmod(clock, 85.0f) / 6));
+            r.peak_where = b;
+        }
+        t.step(dt, h.bpm, lap + 1, clock, slow);
+    }
+    r.show = true;
+    r.age = 4;
+    r.kind = kind;
+    r.score = composure(h.stats);
+    r.word = composure_word(r.score);
+    r.peak = h.stats.peak;
+    r.average = float(h.stats.sum / h.stats.time);
+    r.peak_cause = cause_name(h.stats.peak_cause);
+    for (int i = 0; i < 4; i++)
+        r.zone_share[i] = h.stats.zone_time[i] / h.stats.time;
+    r.seconds = h.stats.time;
+    r.stamina = 1 - h.fatigue;
+    r.hits = crash ? 2 : 0;
+    r.trace = t.points();
+    return r;
 }
 
 } // namespace
@@ -112,132 +187,72 @@ int main(int argc, char **argv)
         return 1;
     }
     preview::install();
-    std::filesystem::path dir = argv[1];
-    std::filesystem::create_directories(dir);
-    std::printf("preview: writing to %s\n", dir.string().c_str());
+    g_dir = argv[1];
+    std::filesystem::create_directories(g_dir);
+    std::printf("preview: writing to %s\n", g_dir.string().c_str());
+    mon::g_fonts = true;
 
-    monitor_shot(dir / "monitor_calm.svg", 1920, 1080, view_at(134, 0.05f, 1.2f), mon::Corner::bottom_left);
-    monitor_shot(dir / "monitor_focused.svg", 1920, 1080, view_at(152, 0.18f, 2.1f), mon::Corner::bottom_left);
-    monitor_shot(dir / "monitor_zone.svg", 1920, 1080, view_at(169, 0.32f, 0.7f), mon::Corner::bottom_left);
-    monitor_shot(dir / "monitor_red.svg", 1920, 1080, view_at(188, 0.71f, 2.6f), mon::Corner::bottom_left);
-    monitor_shot(dir / "monitor_top_right.svg", 1920, 1080, view_at(171, 0.4f, 1.6f), mon::Corner::top_right);
-    monitor_shot(dir / "monitor_large.svg", 1920, 1080, view_at(176, 0.4f, 1.9f), mon::Corner::bottom_left, 1.2f);
-    monitor_shot(dir / "monitor_1440p.svg", 2560, 1440, view_at(163, 0.2f, 1.1f), mon::Corner::bottom_left);
-    monitor_shot(dir / "monitor_720p.svg", 1280, 720, view_at(163, 0.2f, 1.1f), mon::Corner::bottom_left, 0.85f);
-    View spect = view_at(158, 0.3f, 1.4f);
-    spect.subject = "RED BULL RACING";
-    spect.spectating = true;
-    monitor_shot(dir / "monitor_spectating.svg", 1920, 1080, spect, mon::Corner::bottom_left);
-    // the compact layout (Small, 720p), and NO SIGNAL
-    monitor_shot(dir / "monitor_small.svg", 1920, 1080, view_at(171, 0.3f, 1.3f), mon::Corner::bottom_left, 0.85f);
-    monitor_shot(dir / "monitor_720p_normal.svg", 1280, 720, view_at(184, 0.6f, 2.2f), mon::Corner::bottom_left);
-    View nosig = view_at(0, 0, 1.7f);
-    nosig.signal = false;
-    monitor_shot(dir / "monitor_no_signal.svg", 1920, 1080, nosig, mon::Corner::bottom_left);
-    monitor_shot(dir / "monitor_no_signal_720p.svg", 1280, 720, nosig, mon::Corner::bottom_left);
+    const Card fight = card("UNDER PRESSURE", side("YOU", 4, 176, 0.35f), side("TREMBLAY", 5, 168, 0.55f));
+    const Card contact = card("CONTACT", side("YOU", 14, 189, 0.05f), side("RED BULL RACING", 13, 181, 0.4f));
+    const Card longest = card("WHEEL TO WHEEL", side("YOU", 12, 131, 0.1f), side("ALEXANDER MAXIMILIAN SCHWARZENBERGER", 11, 104, 0.55f));
+    race_shot({"carrera"}, view_at(171, 0.36f, 1.4f), &fight);
+    race_shot({"carrera_contacto"}, view_at(189, 0.55f, 2.0f), &contact);
+    race_shot({"carrera_1440p", 2560, 1440}, view_at(171, 0.36f, 1.4f), &fight);
+    race_shot({"carrera_720p", 1280, 720}, view_at(186, 0.78f, 0.9f), &contact);
+    race_shot({"carrera_ultrapanoramica", 3440, 1440}, view_at(171, 0.36f, 1.4f), &fight);
+    race_shot({"carrera_grande"}, view_at(171, 0.36f, 1.4f), &longest, 1.6f);
+    race_shot({"carrera_pequeno"}, view_at(171, 0.36f, 1.4f), &longest, 0.6f);
 
-    Card fight;
-    fight.show = true;
-    fight.age = 3;
-    fight.title = "UNDER PRESSURE";
-    fight.mode = "DEFENDING";
-    fight.you = side("YOU", 4, 183, 0.1f);
-    fight.rival = side("FERRARI", 5, 171, 0.55f);
-    monitor_shot(dir / "card_defending.svg", 1920, 1080, view_at(183, 0.35f, 2.2f), mon::Corner::bottom_left, 1.0f, &fight);
-    Card attack = fight;
-    attack.title = "WHEEL TO WHEEL";
-    attack.mode = "ATTACKING";
-    attack.you = side("YOU", 7, 174, 0.3f);
-    attack.rival = side("MCLAREN", 6, 166, 0.8f);
-    monitor_shot(dir / "card_attacking.svg", 1920, 1080, view_at(174, 0.2f, 0.9f), mon::Corner::bottom_left, 1.0f, &attack);
-    Card contact = fight;
-    contact.title = "CONTACT";
-    contact.mode = "";
-    contact.you = side("YOU", 9, 194, 0.05f);
-    contact.rival = side("P10", 10, 181, 0.4f);
-    monitor_shot(dir / "card_contact.svg", 1920, 1080, view_at(194, 0.2f, 1.3f), mon::Corner::bottom_left, 1.0f, &contact);
-    // the card with a long name, at 720p, 1440p and ultrawide
-    Card longname = fight;
-    longname.rival = side("ALEXANDER MAXIMILIAN SCHWARZENBERGER", 5, 171, 0.55f);
-    monitor_shot(dir / "card_long_name.svg", 1920, 1080, view_at(183, 0.35f, 2.2f), mon::Corner::bottom_left, 1.0f, &longname);
-    monitor_shot(dir / "card_720p.svg", 1280, 720, view_at(183, 0.35f, 2.2f), mon::Corner::bottom_left, 1.0f, &longname);
-    monitor_shot(dir / "card_1440p.svg", 2560, 1440, view_at(183, 0.35f, 2.2f), mon::Corner::bottom_left, 1.0f, &fight);
-    monitor_shot(dir / "card_ultrawide.svg", 3440, 1440, view_at(183, 0.35f, 2.2f), mon::Corner::bottom_left, 1.0f, &fight);
-    // the four corners over a mock-up of the game's HUD, with the card
-    monitor_shot(dir / "hud_bottom_left.svg", 1920, 1080, view_at(176, 0.3f, 1.2f), mon::Corner::bottom_left, 1.0f, &fight, true);
-    monitor_shot(dir / "hud_top_left.svg", 1920, 1080, view_at(176, 0.3f, 1.2f), mon::Corner::top_left, 1.0f, &fight, true);
-    monitor_shot(dir / "hud_top_right.svg", 1920, 1080, view_at(176, 0.3f, 1.2f), mon::Corner::top_right, 1.0f, &fight, true);
-    monitor_shot(dir / "hud_bottom_right.svg", 1920, 1080, view_at(176, 0.3f, 1.2f), mon::Corner::bottom_right, 1.0f, &fight, true);
+    // every state of the monitor and the card, at their real size
+    {
+        const Shot s{"piezas", 1130, 620, false};
+        begin(s);
+        ov::rect(nullptr, 0, 0, s.w, s.h, 0x5B6873FF);
+        std::vector<View> all = {view_at(128, 0.04f, 0.3f), view_at(152, 0.19f, 1.1f), view_at(171, 0.36f, 1.6f), view_at(186, 0.78f, 2.1f)};
+        View b = view_at(174, 0.4f, 0.9f), corner = view_at(181, 0.4f, 1.2f), close = view_at(171, 0.4f, 0.1f), wait = view_at(166, 0.4f, 1.9f);
+        b.breathing = true, b.breath = 0.6f;
+        corner.breath_no = Breath::Answer::corner;
+        close.breath_no = Breath::Answer::traffic;
+        wait.breath_no = Breath::Answer::wait, wait.breath_wait = 41.2f;
+        View watch = view_at(158, 0.3f, 1.4f), team = view_at(163, 0.97f, 0.2f), none = view_at(0, 0, 0.3f), dead = view_at(201, 1, 1.9f);
+        watch.spectating = team.spectating = true, watch.subject = "TREMBLAY", team.subject = "RED BULL RACING", none.signal = false;
+        for (const View &v : {b, corner, close, wait, watch, team, none, dead})
+            all.push_back(v);
+        for (size_t i = 0; i < all.size(); i++)
+            mon::draw_monitor(nullptr, all[i], 20 + 276 * float(i % 4), 20 + 104 * float(i / 4), 1);
+        mon::draw_card(nullptr, fight, 20, 340, 1, 1.4f);
+        mon::draw_card(nullptr, contact, 570, 340, 1, 0.7f);
+        mon::draw_card(nullptr, longest, 20, 430, 1, 2.0f);
+        Card nobody = card("CONTACT", side("YOU", 0, 99, 0.2f), side("CAR 7", 0, 200, 0.4f));
+        mon::draw_card(nullptr, nobody, 570, 430, 1, 0.2f);
+        hs::Placement note = hs::place(mon::kMonitorSlot, SwoftyHudSlotState{}, 1920, 1080);
+        note.x = 20, note.y = 520;
+        mon::draw_note(nullptr, note, 1920, 1080, "WHEEL BUTTON", "Hold the one you want for a second");
+        save(s);
+    }
 
-    Report race;
-    race.show = true;
-    race.age = 4;
-    race.kind = Kind::race;
-    race.score = 81;
-    race.word = composure_word(81);
-    race.grade = composure_grade(81);
-    race.peak = 192;
-    race.average = 167;
-    race.peak_cause = "LIGHTS OUT";
-    race.peak_where = "LAP 1 \xC2\xB7 TURN 1";
-    race.zone_share[0] = 0.04f;
-    race.zone_share[1] = 0.21f;
-    race.zone_share[2] = 0.63f;
-    race.zone_share[3] = 0.12f;
-    race.seconds = 47 * 60 + 5;
-    race.stamina = 0.58f;
-    race.spikes = 9;
-    report_shot(dir / "report_race.svg", race);
-    Report rattled = race;
-    rattled.score = 44;
-    rattled.word = composure_word(44);
-    rattled.grade = composure_grade(44);
-    rattled.peak = 199;
-    rattled.peak_cause = "CONTACT";
-    rattled.peak_where = "LAP 12 \xC2\xB7 TURN 4";
-    rattled.zone_share[0] = 0.02f;
-    rattled.zone_share[1] = 0.12f;
-    rattled.zone_share[2] = 0.38f;
-    rattled.zone_share[3] = 0.48f;
-    rattled.stamina = 0.22f;
-    rattled.spikes = 17;
-    report_shot(dir / "report_rattled.svg", rattled);
-    Report quali = race;
-    quali.kind = Kind::qualifying;
-    quali.score = 92;
-    quali.word = composure_word(92);
-    quali.grade = composure_grade(92);
-    quali.peak = 174;
-    quali.average = 152;
-    quali.peak_cause = "PRESSURE";
-    quali.peak_where = "LAP 6 \xC2\xB7 TURN 13";
-    quali.zone_share[0] = 0.18f;
-    quali.zone_share[1] = 0.47f;
-    quali.zone_share[2] = 0.35f;
-    quali.zone_share[3] = 0;
-    quali.seconds = 18 * 60 + 42;
-    quali.stamina = 0.93f;
-    quali.spikes = 2;
-    report_shot(dir / "report_qualifying.svg", quali);
-    Report brief = quali;
-    brief.kind = Kind::practice;
-    brief.seconds = 42;
-    report_shot(dir / "report_short_pad.svg", brief, true);
-    // the visual pass (15 Nov): 720p with long names, the red zone, the report in each place over the mock HUD
-    View red720 = view_at(191, 0.55f, 2.0f);
-    monitor_shot(dir / "monitor_720p_red.svg", 1280, 720, red720, mon::Corner::bottom_left);
-    monitor_shot(dir / "monitor_red_1080p.svg", 1920, 1080, view_at(191, 0.55f, 2.0f), mon::Corner::bottom_left, 1.0f,
-                 nullptr, true);
-    Card longer = fight;
-    longer.you = side("YOU", 12, 188, 0.1f);
-    longer.rival = side("ALEXANDER MAXIMILIAN SCHWARZENBERGER", 11, 179, 0.55f);
-    monitor_shot(dir / "card_720p_long_names.svg", 1280, 720, red720, mon::Corner::bottom_left, 1.0f, &longer, true);
-    monitor_shot(dir / "card_1080p_hud.svg", 1920, 1080, view_at(176, 0.3f, 1.2f), mon::Corner::bottom_left, 1.0f, &longer,
-                 true);
-    report_shot(dir / "report_hud_left.svg", rattled, false, 1920, 1080, mon::ReportAt::left, true);
-    report_shot(dir / "report_hud_right.svg", rattled, false, 1920, 1080, mon::ReportAt::right, true);
-    report_shot(dir / "report_hud_centre.svg", rattled, false, 1920, 1080, mon::ReportAt::centre, true);
-    report_shot(dir / "report_720p_hud.svg", race, false, 1280, 720, mon::ReportAt::left, true);
-    report_shot(dir / "report_ultrawide_hud.svg", race, false, 3440, 1440, mon::ReportAt::left, true);
+    const Report race = played(Kind::race, 14, true, true, 4), calm = played(Kind::race, 5, false, false, 9),
+                 longrace = played(Kind::race, 57, true, true, 12), quali = played(Kind::qualifying, 8, false, false, 3);
+    report_shot({"informe"}, race);
+    report_shot({"informe_720p", 1280, 720}, race, mon::ReportAt::right);
+    report_shot({"informe_ultrapanoramica", 3440, 1440}, longrace, mon::ReportAt::centre, true);
+    {
+        const Shot s{"informes", 1380, 820, false};
+        begin(s);
+        ov::rect(nullptr, 0, 0, s.w, s.h, 0x5B6873FF);
+        Report rough = race, brief = quali, nothing = quali, red = longrace;
+        rough.score = 38, rough.word = composure_word(38), rough.stamina = 0.08f, rough.hits = 11, rough.peak_cause = "WHEEL TO WHEEL", rough.peak_where = "LAP 57 \xC2\xB7 TURN 12A";
+        rough.zone_share[0] = 0.10f, rough.zone_share[1] = 0.10f, rough.zone_share[2] = 0.10f, rough.zone_share[3] = 0.70f;
+        brief.kind = Kind::practice, brief.seconds = 42, brief.trace.resize(12);
+        nothing.trace.clear(), nothing.peak_cause.clear(), nothing.kind = Kind::time_trial;
+        for (TracePoint &q : red.trace)
+            q.neutral = q.neutral ? 2 : 0;
+        const Report *all[] = {&calm, &quali, &rough, &brief, &nothing, &red};
+        for (int i = 0; i < 6; i++)
+            mon::draw_report(nullptr, *all[i], 15 + 455 * float(i % 3), 12 + 404 * float(i / 3), 1, i == 4 ? "" : "Esc");
+        save(s);
+    }
+    mon::g_fonts = false; // without the addon's letters
+    race_shot({"carrera_sin_letra"}, view_at(171, 0.36f, 1.4f), &fight);
     return 0;
 }

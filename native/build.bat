@@ -4,7 +4,8 @@ rem   build.bat                -> native\pulse.dll (same as "build.bat dll")
 rem   build.bat test           -> the DLL, then model_test (the heart on made-up sessions), plugin_test (the
 rem                               session against the SDK's fake live state: hearts, cards, report, screen effect)
 rem                               and fx_test (fx\pulse_core.hlsli, the shader's formula, compiled as C++)
-rem   build.bat model          -> only model_test; "plugin" and "fx" likewise
+rem                               and parts_test (the hits, the breath, the report's line, the engineer, the keys)
+rem   build.bat model          -> only model_test; "parts", "plugin" and "fx" likewise
 rem   build.bat preview <dir>  -> draws the monitor, the broadcast card and the report into SVG files
 rem                               (tools\render_svgs.py makes PNGs)
 rem   build.bat shader         -> compiles fx\pulse.hlsl the way the launcher's build does (swofty postfx compile)
@@ -43,13 +44,14 @@ set TESTS=
 if /i "%WHAT%"=="dll" set DLL=1
 if /i "%WHAT%"=="test" (
     set DLL=1
-    set "TESTS=model plugin fx"
+    set "TESTS=model parts plugin fx"
 )
 if /i "%WHAT%"=="model" set "TESTS=model"
 if /i "%WHAT%"=="fx" set "TESTS=fx"
+if /i "%WHAT%"=="parts" set "TESTS=parts"
 if /i "%WHAT%"=="plugin" set "TESTS=plugin"
 if "%DLL%"=="0" if "%TESTS%"=="" (
-    echo build.bat: unknown target "%WHAT%" ^(dll, test, model, plugin, fx, preview, shader^)
+    echo build.bat: unknown target "%WHAT%" ^(dll, test, model, parts, plugin, fx, preview, shader^)
     exit /b 1
 )
 

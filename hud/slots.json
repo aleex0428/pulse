@@ -2,12 +2,12 @@
   "hud.slot": {
     "monitor": {
       "name": "PULSE monitor",
-      "rect": [0.03, 0.70, 0.1656, 0.1037],
+      "rect": [0.0302, 0.6926, 0.13125, 0.08148],
       "anchor": "bottom_left"
     },
     "card": {
       "name": "PULSE card",
-      "rect": [0.34375, 0.06, 0.3125, 0.1222],
+      "rect": [0.36458, 0.037, 0.27083, 0.06852],
       "anchor": "top"
     }
   }

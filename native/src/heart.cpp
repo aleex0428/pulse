@@ -154,7 +154,9 @@ void update(Heart &h, const Inputs &in)
         start = std::max(start, 26.0f * std::exp(-h.since_start / 14.0f));
     float rush = 34.0f * h.adrenaline;
     float tired = 9.0f * h.fatigue;
-    float target = base + pace + load + fight + stakes + start + rush + tired;
+    // 0.2.0: a wet track keeps the driver on the edge
+    float rain = in.known && in.on_track && in.speed > 20 ? 8.0f * clamp01(in.wet) : 0.0f;
+    float target = base + pace + load + fight + stakes + start + rush + tired + rain;
 
     // what brings it down
     if (in.known) {
@@ -173,6 +175,7 @@ void update(Heart &h, const Inputs &in)
     }
     if (in.red_flag)
         target = base - 22 + rush * 0.5f;
+    target -= in.breath;
     h.target = std::clamp(target, 70.0f, 198.0f);
 
     // the cause: the biggest part, if it is a real one
@@ -183,7 +186,8 @@ void update(Heart &h, const Inputs &in)
                  {rush, h.spike_cause},
                  {fight, h.defending ? Cause::defending : Cause::wheel_to_wheel},
                  {load, Cause::g_load},
-                 {stakes, Cause::pressure}};
+                 {stakes, Cause::pressure},
+                 {rain, Cause::rain}};
     if (in.formation)
         parts[0].c = Cause::pressure;
     Part best{4.0f, Cause::none};
@@ -194,6 +198,8 @@ void update(Heart &h, const Inputs &in)
 
     // the heart follows: quick up, slow down, slower still when tired
     float tau = h.target > h.bpm ? 2.2f : 8.0f * (1.0f + h.fatigue);
+    if (in.breathing && h.target < h.bpm)
+        tau = std::min(tau, 4.0f);
     h.bpm += (h.target - h.bpm) * follow(dt, tau);
     h.bpm = std::clamp(h.bpm, 55.0f, 205.0f);
 
@@ -206,7 +212,8 @@ void update(Heart &h, const Inputs &in)
     // model_test's curve: about 0.5 at the end of 90 minutes in clean air, about 0.7 with fights now and then
     float effort = clamp01((h.bpm - 150.0f) / 35.0f) * (0.6f + 0.4f * clamp01(h.strain / 3.0f));
     float driving = in.known && in.on_track && in.speed > 20 ? 0.27f : 0.0f;
-    h.fatigue = clamp01(h.fatigue + dt * (driving + effort) * 0.95f / 5400.0f);
+    float work = (driving + effort) * (1.0f + 0.25f * clamp01(in.wet));
+    h.fatigue = clamp01(h.fatigue + dt * work * 0.95f / 5400.0f);
     if (h.bpm < 130)
         h.fatigue = std::max(0.0f, h.fatigue - dt / 3600.0f);
     h.phase += dt * h.bpm / 60.0f;
@@ -280,6 +287,10 @@ const char *cause_name(Cause c)
         return "PRESSURE";
     case Cause::restart:
         return "RESTART";
+    case Cause::wall:
+        return "HIT THE WALL";
+    case Cause::rain:
+        return "THE RAIN";
     }
     return "";
 }

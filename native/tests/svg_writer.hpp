@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // The previews' overlay: the core's drawing calls written into an SVG file instead of the game (the writer Silly
-// Season's and Driver Momentum's previews use). Text widths are an estimate of the game's font (Titillium Web
-// SemiBold). Install it with preview::install() before drawing.
+// Season's and Driver Momentum's previews use). Text widths are those of the addon's letters (IBM Plex Sans
+// Condensed). Install it with preview::install() before drawing.
 #pragma once
 #include <swofty/mixin.hpp>
 #include <swofty/overlay.hpp>
@@ -30,26 +30,16 @@ inline std::string col(uint32_t rgba, const char *what)
     return b;
 }
 
-inline float char_w(uint32_t c)
+// the advances of IBM Plex Sans Condensed (SemiBold, Bold), thousandths of its size, from the space to '~' and the middle dot
+inline constexpr int kAdvance[2][96] = {{212,284,429,582,533,870,644,235,303,303,514,540,274,362,274,401,540,540,540,540,540,540,540,540,540,540,282,282,540,540,540,447,811,606,600,581,625,544,523,641,651,387,494,614,473,737,651,642,583,642,601,546,524,624,583,861,595,566,540,299,401,299,540,502,540,507,544,464,544,505,328,492,532,252,255,511,268,802,532,506,544,544,357,449,334,533,476,739,488,483,452,329,346,329,540,316},
+                                        {212,292,452,561,535,884,652,244,304,304,556,540,284,360,284,422,540,540,540,540,540,540,540,540,540,540,304,304,540,540,540,452,814,618,602,589,630,549,528,646,654,397,506,630,480,738,654,642,595,642,610,556,527,630,598,884,612,579,546,302,422,302,540,500,540,516,550,468,550,508,341,499,540,262,266,524,277,808,540,508,550,550,367,455,342,540,490,756,501,496,466,338,370,338,540,324}};
+inline float char_w(uint32_t c, bool bold = false)
 {
-    if (c == ' ')
-        return 0.24f;
-    if (c == 'i' || c == 'l' || c == 'j' || c == '.' || c == ',' || c == ':' || c == ';' || c == '\'' || c == '!' || c == '|')
-        return 0.24f;
-    if (c == 'I')
-        return 0.27f;
-    if (c == 'm' || c == 'w')
-        return 0.78f;
-    if (c == 'M' || c == 'W')
-        return 0.85f;
-    if (c >= 'A' && c <= 'Z')
-        return 0.62f;
-    if (c >= '0' && c <= '9')
-        return 0.53f;
-    if (c == 'f' || c == 't' || c == 'r')
-        return 0.36f;
-    return 0.5f;
+    if (c == 0xB7)
+        return kAdvance[bold][95] / 1000.0f;
+    return (c >= 32 && c < 127 ? kAdvance[bold][c - 32] : 560) / 1000.0f;
 }
+inline bool is_bold(const SwoftyTextStyle *s) { return s->font_id && std::string_view(s->font_id) == "pulse-bold"; }
 
 inline std::vector<uint32_t> codepoints(std::string_view s)
 {
@@ -69,12 +59,12 @@ inline std::vector<uint32_t> codepoints(std::string_view s)
     return cps;
 }
 
-inline float line_w(std::string_view s, float px, float tracking)
+inline float line_w(std::string_view s, float px, float tracking, bool bold = false)
 {
     float w = 0;
     auto cps = codepoints(s);
     for (uint32_t c : cps)
-        w += char_w(c >= 0xC0 && c < 0x180 ? 'a' : c) * px + tracking;
+        w += char_w(c >= 0xC0 && c < 0x180 ? 'a' : c, bold) * px + tracking;
     return w;
 }
 
@@ -156,7 +146,7 @@ inline void measure_styled(const SwoftyPaint *, const SwoftyTextStyle *s, const 
     auto lines = wrap(t, s->px, s->tracking, s->max_width);
     float mw = 0;
     for (auto &l : lines)
-        mw = std::max(mw, line_w(l, s->px, s->tracking));
+        mw = std::max(mw, line_w(l, s->px, s->tracking, is_bold(s)));
     *w = mw;
     *h = s->px + (lines.size() - 1) * s->px * s->line_height;
 }
@@ -170,8 +160,8 @@ inline void text_styled(SwoftyPaint *, float x, float y, const SwoftyTextStyle *
     for (size_t i = 0; i < lines.size(); ++i) {
         char b[260];
         std::snprintf(b, sizeof b,
-                      "<text x=\"%.1f\" y=\"%.1f\" font-size=\"%.1f\" letter-spacing=\"%.2f\" text-anchor=\"%s\" ", x,
-                      top + i * s->px * s->line_height + s->px * 0.80f, s->px, s->tracking, anchor);
+                      "<text x=\"%.1f\" y=\"%.1f\" font-size=\"%.1f\" letter-spacing=\"%.2f\" text-anchor=\"%s\" font-weight=\"%d\" ", x,
+                      top + i * s->px * s->line_height + s->px * 0.80f, s->px, s->tracking, anchor, is_bold(s) ? 700 : 600);
         std::string shadow;
         if (s->shadow_rgba & 0xFF) {
             char f[200];
@@ -371,19 +361,15 @@ inline void begin()
     char b[400];
     std::snprintf(b, sizeof b,
                   "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%.0f\" height=\"%.0f\" viewBox=\"0 0 %.0f %.0f\" "
-                  "font-family=\"'Titillium Web', sans-serif\" font-weight=\"600\">\n"
-                  "<style>@import url('https://fonts.googleapis.com/css2?family=Titillium+Web:wght@600&amp;display=block');</style>\n",
+                  "font-family=\"'IBM Plex Sans Condensed', sans-serif\" font-weight=\"600\">\n"
+                  "<style>@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Condensed:wght@600;700&amp;display=block');</style>\n",
                   W, H, W, H);
     out += b;
-    // a stand-in for the game behind the overlay: a dusky track, the race HUD's tower on the left
+    // a stand-in for the game behind the overlay: a dusky track
     out += "<defs><linearGradient id=\"bg\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\"><stop offset=\"0\" stop-color=\"#5d7a96\"/>"
            "<stop offset=\"0.45\" stop-color=\"#9aa7a8\"/><stop offset=\"0.46\" stop-color=\"#3c4148\"/>"
            "<stop offset=\"1\" stop-color=\"#23262b\"/></linearGradient></defs>"
            "<rect width=\"100%\" height=\"100%\" fill=\"url(#bg)\"/>\n";
-    char tower[200];
-    std::snprintf(tower, sizeof tower, "<rect x=\"%.0f\" y=\"%.0f\" width=\"%.0f\" height=\"%.0f\" fill=\"#000000\" fill-opacity=\"0.55\"/>\n",
-                  W * 0.03f, H * 0.12f, W * 0.13f, H * 0.62f);
-    out += tower;
 }
 
 inline void save(const std::filesystem::path &file)

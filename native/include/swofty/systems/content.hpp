@@ -45,8 +45,9 @@ struct WorldBranding {                             // content.package 1.7: a gam
     std::string from;                              // the stock row it copies; empty: f1_26
     std::string timing_tower_logo;                 // timing_tower_logo_texture_path, a timing_tower_logos slice key
     std::optional<bool> broadcast_show_f1_logo;
+    std::string team_select_title;                 // team_select_mini_title, a lang key
 };
-SWOFTY_RECORD(WorldBranding, from, timing_tower_logo, broadcast_show_f1_logo)
+SWOFTY_RECORD(WorldBranding, from, timing_tower_logo, broadcast_show_f1_logo, team_select_title)
 
 struct World {                                     // content.package 1.7: the box's own world, [FILENAME]_<name>
     std::string name;                              // "e1950": environment_package/tracks/<code>/wep/<code>_e1950.erp
@@ -67,12 +68,15 @@ struct Package {
     std::string setup_mode = "swofty_f1";
     std::string leaderboard = "box";
     bool virtual_list = false;
+    std::vector<std::string> from_lists;           // content.package 1.10: virtual lists read into this one on a press
+    bool drivers_by_seat = false;                  // content.package 1.11: composed seats keep this list's own drivers
+    bool piece = false;                            // content.package 1.11: a virtual list a composed box reads, never a box
     std::optional<World> world;                    // content.package 1.7, with SWOFTY_BOX_OWN_WORLDS=1
     StatId stat_id = StatId::automatic;
     json::Value extra;
 };
 SWOFTY_RECORD(Package, title, entrant_list, season, calendar, teams, rules, setup_mode, leaderboard, virtual_list,
-              world, stat_id)
+              from_lists, drivers_by_seat, piece, world, stat_id)
 
 struct TimeTrial {
     std::string entrant_list;
@@ -111,15 +115,15 @@ struct PackageUi {
 SWOFTY_RECORD(PackageUi, package, textures, root, srgb, archives)
 SWOFTY_RECORD_REGISTRY(PackageUi, "ui.per_package")
 
-enum class BoxAssetKind { garage, sponsors, marshals, crowd, principal, other };
-SWOFTY_ENUM(BoxAssetKind, garage, sponsors, marshals, crowd, principal, other)
+enum class BoxAssetKind { garage, sponsors, marshals, crowd, principal, scene, world, other };
+SWOFTY_ENUM(BoxAssetKind, garage, sponsors, marshals, crowd, principal, scene, world, other)
 
 // Stock-named resources only one box's sessions load: a folder of .dds and .png files the core packs (the
 // teams::Garage way), or a ready .erp of the addon. The archive is listed first in the asset groups of the box's
 // cars (every car, or one team entry's), so a session of any other box never loads it. The game keeps the first
 // copy of a name it loads, so it only shows where the cars load before the stock archive (docs: box-assets).
 struct BoxAssets {
-    static constexpr Version version{1, 0};
+    static constexpr Version version{1, 2};
     Ref<Package> package;
     BoxAssetKind kind = BoxAssetKind::other;
     std::string entry;                  // the key of one team entry of the package; empty: every car of the box
@@ -128,9 +132,10 @@ struct BoxAssets {
     bool srgb = true;                   // a .png is encoded as sRGB BC7
     Path archive;                       // or a ready .erp archive of the addon
     std::vector<std::string> resources; // the eaid:// name prefixes it may hold (required with archive)
+    std::vector<std::string> groups;    // kind scene / world: the stock asset groups (.assetgroup) that read the archive first
     json::Value extra;
 };
-SWOFTY_RECORD(BoxAssets, package, kind, entry, textures, root, srgb, archive, resources)
+SWOFTY_RECORD(BoxAssets, package, kind, entry, textures, root, srgb, archive, resources, groups)
 SWOFTY_RECORD_REGISTRY(BoxAssets, "content.box_assets")
 
 inline Registry<Package> packages{"content.package", {.applies = Applies::content}};

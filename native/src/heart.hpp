@@ -28,6 +28,8 @@ enum class Cause : uint8_t {
     g_load,
     pressure,
     restart,
+    wall,
+    rain,
 };
 
 // What one car does in one tick.
@@ -49,6 +51,9 @@ struct Inputs {
     int safety_car = 0;           // 0 none, 1 safety car, 2 virtual
     bool red_flag = false;
     bool formation = false;       // a race whose lights are not out yet
+    float wet = 0;                // 0.2.0: how wet the track drives, 0..1
+    float breath = 0;             // 0.2.0: what a breath takes off, in bpm (0 without one)
+    bool breathing = false;       // the breath is being taken: the heart follows it down sooner
     bool count = false;           // add this tick to the session's numbers (the player's heart, not paused)
 };
 

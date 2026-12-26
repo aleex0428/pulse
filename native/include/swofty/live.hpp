@@ -8,6 +8,8 @@
 #include <string>
 #include <vector>
 #include <swofty_api.h>
+#include <swofty/db.hpp>
+#include <swofty/lang.hpp>
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -24,7 +26,9 @@
 // consistent from any thread. A value the game does not give for a car has its bit in Car::have clear and is zero;
 // check has() before drawing it. A vehicle id is the slot of the game's vehicle table, the same index as
 // cars::live::Car::index() and not the UDP participant index. Every call answers empty on a core without the
-// live state, while no session is live, or while the group is not yet verified for the running build.
+// live state, while no session is live, or while the group is not yet verified for the running build. On a core with
+// table version 10 the calls go through its wide table, so they answer for every car (vehicle ids below max_cars, a
+// grid of more than SWOFTY_LIVE_MAX_CARS included) and order() and road_order() hold the whole order.
 
 namespace swofty::live {
 
@@ -32,9 +36,10 @@ using Car = SwoftyLiveCar;
 using Session = SwoftyLiveSession;
 using Turn = SwoftyLiveTurn;
 using CarDetail = SwoftyLiveCarDetail;
+using Weather = SwoftyLiveWeather;
 
 constexpr uint32_t version = SWOFTY_LIVE_VERSION;
-constexpr uint32_t max_cars = SWOFTY_LIVE_MAX_CARS;
+constexpr uint32_t max_cars = SWOFTY_LIVE_CARS;
 constexpr int32_t no_gap = SWOFTY_LIVE_NO_GAP;
 
 enum class GameMode : uint8_t { unknown = 0, grand_prix = 1, time_trial = 2 };
@@ -50,10 +55,18 @@ inline std::atomic<const SwoftyLive *> &override_table()
 
 inline void set_table(const SwoftyLive *t) { override_table() = t; }
 
+inline const SwoftyLive *widest(const SwoftyLive *t)
+{
+    if (t && t->version >= 10 && t->wide)
+        if (const SwoftyLive *w = t->wide(); w && w->version >= 10)
+            return w;
+    return t;
+}
+
 inline const SwoftyLive *table()
 {
     if (auto t = override_table().load())
-        return t->version >= 1 ? t : nullptr;
+        return t->version >= 1 ? widest(t) : nullptr;
 #if defined(_WIN32)
     static std::atomic<const SwoftyLive *> found{nullptr};
     if (auto t = found.load())
@@ -63,6 +76,7 @@ inline const SwoftyLive *table()
     const SwoftyLive *t = get ? get() : nullptr;
     if (t && t->version < 1)
         t = nullptr;
+    t = widest(t);
     found = t;
     return t;
 #else
@@ -85,6 +99,15 @@ inline std::optional<Session> session()
     if (!t || !t->session || t->session(&s) != SWOFTY_ASSET_OK)
         return std::nullopt;
     return s;
+}
+
+inline std::optional<Weather> weather()
+{
+    auto t = detail::table();
+    Weather w{};
+    if (!t || t->version < 8 || !t->weather || t->weather(&w) != SWOFTY_ASSET_OK)
+        return std::nullopt;
+    return w;
 }
 
 inline std::optional<Car> car(uint32_t vehicle)
@@ -159,6 +182,19 @@ inline std::optional<std::string> driver_name(uint32_t vehicle)
     return std::string(name);
 }
 
+// The driver's 3-letter code the stock key driver.name_code shows for the car
+// (the initials of its driver record), for one text leaf per tower row. Empty
+// on a core whose live table is older than version 9, for a car a human drives,
+// and while the driver names group is off.
+inline std::optional<std::string> name_code(uint32_t vehicle) {
+  auto t = detail::table();
+  char code[16] = {};
+  if (!t || t->version < 9 || !t->driver_name_code ||
+      t->driver_name_code(vehicle, code, sizeof code) != SWOFTY_ASSET_OK)
+    return std::nullopt;
+  return std::string(code);
+}
+
 inline std::optional<std::string> team_badge_texture(uint32_t vehicle)
 {
     auto t = detail::table();
@@ -197,6 +233,56 @@ inline const SwoftyLiveImages *images()
 {
     const auto *t = detail::table();
     return t && t->version >= 4 && t->images ? t->images() : nullptr;
+}
+
+// Grid rundown driver portraits (table version 7, images table version 2). Call start_portraits() before the race
+// loads; the game renders each portrait once there, and only when it queues the grid rundown.
+inline bool start_portraits()
+{
+    const auto *i = images();
+    return i && i->version >= 2 && i->start_portraits && i->start_portraits(0) == SWOFTY_ASSET_OK;
+}
+
+// The car's portrait reference ("eaid://game_rtt_tex_NNNN"), for images()->image (64x64 at most) or portrait_image.
+inline std::optional<std::string> driver_portrait(uint32_t vehicle)
+{
+    const auto *t = detail::table();
+    char reference[64] = {};
+    if (!t || t->version < 7 || !t->driver_portrait ||
+        t->driver_portrait(vehicle, reference, sizeof reference) != SWOFTY_ASSET_OK)
+        return std::nullopt;
+    return std::string(reference);
+}
+
+struct Image {
+    uint32_t width = 0, height = 0;
+    uint64_t revision = 0;
+    std::vector<uint8_t> rgba;
+};
+
+// A reference's pixels at full size through images()->image_full: RGBA8 rows, width * 4 bytes each, alpha kept.
+inline std::optional<Image> portrait_image(const std::string &reference)
+{
+    const auto *i = images();
+    if (!i || i->version < 2 || !i->image_full)
+        return std::nullopt;
+    Image out;
+    if (i->image_full(reference.c_str(), nullptr, 0, &out.width, &out.height, &out.revision) != SWOFTY_ASSET_INVALID ||
+        !out.width || !out.height || out.width > SWOFTY_LIVE_PORTRAIT_MAX_SIDE || out.height > SWOFTY_LIVE_PORTRAIT_MAX_SIDE)
+        return std::nullopt;
+    out.rgba.resize(size_t(out.width) * out.height * 4);
+    if (i->image_full(reference.c_str(), out.rgba.data(), uint32_t(out.rgba.size()), &out.width, &out.height,
+                      &out.revision) != SWOFTY_ASSET_OK ||
+        size_t(out.width) * out.height * 4 > out.rgba.size())
+        return std::nullopt;
+    out.rgba.resize(size_t(out.width) * out.height * 4);
+    return out;
+}
+
+inline std::optional<Image> driver_portrait_image(uint32_t vehicle)
+{
+    auto reference = driver_portrait(vehicle);
+    return reference ? portrait_image(*reference) : std::nullopt;
 }
 
 inline std::optional<uint64_t> frame()
@@ -323,6 +409,40 @@ inline uint8_t hud_hidden_by(const Session &s)
     return has(s, SWOFTY_LIVE_SHAVE_HUD) ? s.hud_hidden_by : 0;
 }
 
+// The camera the game shows, SWOFTY_LIVE_CAMERA_*. Empty when the core cannot tell (no view state yet, or a core
+// without the field).
+inline std::optional<uint8_t> camera(const Session &s)
+{
+    return has(s, SWOFTY_LIVE_SHAVE_CAMERA) ? std::optional<uint8_t>(s.camera) : std::nullopt;
+}
+
+// Whether the player looks from inside the car: the cockpit camera. False for any other camera or when the bit is
+// clear.
+inline bool camera_in_cockpit(const Session &s)
+{
+    return has(s, SWOFTY_LIVE_SHAVE_CAMERA) && s.camera == SWOFTY_LIVE_CAMERA_COCKPIT;
+}
+
+// The panel open on the player's MFD, SWOFTY_LIVE_MFD_CLOSED while it is closed. Empty when the core cannot tell (its
+// memory read is off on this build and the game's UDP telemetry output is off, or a core without the read).
+inline std::optional<uint8_t> mfd_panel(const Session &s)
+{
+    return has(s, SWOFTY_LIVE_SHAVE_MFD) ? std::optional<uint8_t>(s.mfd_panel) : std::nullopt;
+}
+
+// Whether the player's MFD is open now; false when it is closed or the core cannot tell.
+inline bool mfd_open(const Session &s) { return has(s, SWOFTY_LIVE_SHAVE_MFD) && s.mfd_panel != SWOFTY_LIVE_MFD_CLOSED; }
+
+// The gear the game suggests to the player now, 1 to 8. Empty while it suggests none (between its suggestion zones,
+// or with a gearbox assist other than Manual and Suggested Gear) and when the core cannot tell (its memory read is off
+// on this build and the game's UDP telemetry output is off, or a core without the read).
+inline std::optional<uint8_t> suggested_gear(const Session &s)
+{
+    return has(s, SWOFTY_LIVE_SHAVE_SUGGESTED_GEAR) && s.suggested_gear >= 1 && s.suggested_gear <= 8
+               ? std::optional<uint8_t>(s.suggested_gear)
+               : std::nullopt;
+}
+
 struct PitWindow {
     uint8_t ideal_lap, latest_lap, rejoin_position;
 };
@@ -366,12 +486,83 @@ inline std::optional<uint32_t> team_colour(const CarDetail &d)
     return has(d, SWOFTY_LIVE_HAVE_IDENTITY) && d.team_colour ? std::optional<uint32_t>(d.team_colour) : std::nullopt;
 }
 
+// The car's delta to the safety car's or the virtual safety car's required time, in seconds as the game sends it.
+inline std::optional<float> safety_car_delta_s(const CarDetail &d)
+{
+    return has(d, SWOFTY_LIVE_HAVE_SC_DELTA) ? std::optional<float>(d.safety_car_delta_s) : std::nullopt;
+}
+
 // The car's best time in each sector this session, 0 for a sector it has no time in yet.
 inline std::optional<std::array<uint32_t, 3>> sector_bests(const CarDetail &d)
 {
     if (!has(d, SWOFTY_LIVE_HAVE_SECTOR_BESTS))
         return std::nullopt;
     return std::array<uint32_t, 3>{d.personal_best_sector_ms[0], d.personal_best_sector_ms[1], d.personal_best_sector_ms[2]};
+}
+
+// A car's driver by name, from the entrants.drivers row whose stat_id is the car's driver_id: code is the row's
+// initials ("VER"), first_name and last_name its names in the game's language (the lng_* text, or the stored
+// string when it is not a key), label the row's _metadata_, name_reversed its is_name_reversed (family name first).
+struct DriverIdentity {
+    uint32_t stat_id = 0;
+    std::string code, first_name, last_name, label;
+    bool name_reversed = false;
+};
+
+namespace detail {
+
+inline std::string driver_text(const db::Cursor *c, const char *field)
+{
+    db::Value v{};
+    if (db::cell(c, field, &v) != db::Result::ok || !v.s || !v.s[0])
+        return {};
+    std::string stored = v.s;
+    if (stored.rfind("lng_", 0) != 0)
+        return stored == "default" ? std::string{} : stored;
+    return lang::text(stored).value_or(std::string{});
+}
+
+}
+
+// The driver of the entrants.drivers row with this stat_id. Empty while the database is not loaded, when no row has
+// it, and when the id is ambiguous: the 2024 and 2025 UDP formats carry one byte, so a driver id below 255 that is
+// also the low byte of an added driver's stat_id names no single row. Reads the database at each call.
+inline std::optional<DriverIdentity> driver_identity(uint32_t driver_id)
+{
+    if (driver_id == 255 || !db::available())
+        return std::nullopt;
+    std::optional<DriverIdentity> found;
+    int matches = 0;
+    db::Cursor cur{};
+    for (db::Result r = db::open("entrants.drivers", &cur); r == db::Result::ok; r = db::step(&cur)) {
+        db::Value id{};
+        if (db::cell(&cur, "stat_id", &id) != db::Result::ok || id.i < 0)
+            continue;
+        uint32_t stat = static_cast<uint32_t>(id.i);
+        if (stat != driver_id && !(driver_id < 255 && (stat & 0xff) == driver_id))
+            continue;
+        if (++matches > 1)
+            return std::nullopt;
+        DriverIdentity d;
+        d.stat_id = stat;
+        d.code = detail::driver_text(&cur, "initials");
+        d.first_name = detail::driver_text(&cur, "first_name");
+        d.last_name = detail::driver_text(&cur, "last_name");
+        if (const char *label = db::row_name(&cur))
+            d.label = label;
+        db::Value reversed{};
+        d.name_reversed = db::cell(&cur, "is_name_reversed", &reversed) == db::Result::ok && reversed.i != 0;
+        found = std::move(d);
+    }
+    return found;
+}
+
+// The car's driver by name (driver_identity above), from its UDP driver id; empty without SWOFTY_LIVE_HAVE_IDENTITY.
+inline std::optional<DriverIdentity> driver_identity(const CarDetail &d)
+{
+    if (!has(d, SWOFTY_LIVE_HAVE_IDENTITY))
+        return std::nullopt;
+    return driver_identity(d.driver_id);
 }
 
 inline GameMode game_mode(const Session &s)
@@ -414,13 +605,32 @@ struct Order {
     }
 };
 
+namespace detail {
+
+// The whole order from table version 10's order(), else the session's first SWOFTY_LIVE_MAX_CARS places.
+inline std::vector<uint32_t> order_of(const Session &s, uint32_t which)
+{
+    auto t = table();
+    if (t && t->version >= 10 && t->order) {
+        uint32_t ids[max_cars] = {}, count = 0;
+        if (t->order(which, ids, max_cars, &count) == SWOFTY_ASSET_OK)
+            return std::vector<uint32_t>(ids, ids + (count < max_cars ? count : max_cars));
+    }
+    const bool road = which == SWOFTY_LIVE_ORDER_ROAD;
+    const uint32_t *from = road ? s.road_order : s.order;
+    const uint32_t n = road ? s.on_track : s.classified;
+    return std::vector<uint32_t>(from, from + (n < SWOFTY_LIVE_MAX_CARS ? n : SWOFTY_LIVE_MAX_CARS));
+}
+
+}
+
 inline Order order()
 {
     Order o;
     auto s = session();
     if (!s || !has(*s, SWOFTY_LIVE_SHAVE_ORDER))
         return o;
-    o.ids.assign(s->order, s->order + (s->classified < max_cars ? s->classified : max_cars));
+    o.ids = detail::order_of(*s, SWOFTY_LIVE_ORDER_CLASSIFIED);
     if (s->player >= 0)
         o.player_rank = o.rank_of(static_cast<uint32_t>(s->player));
     if (s->subject >= 0)
@@ -433,7 +643,7 @@ inline std::vector<uint32_t> road_order()
     auto s = session();
     if (!s || !has(*s, SWOFTY_LIVE_SHAVE_ROAD_ORDER))
         return {};
-    return std::vector<uint32_t>(s->road_order, s->road_order + (s->on_track < max_cars ? s->on_track : max_cars));
+    return detail::order_of(*s, SWOFTY_LIVE_ORDER_ROAD);
 }
 
 }

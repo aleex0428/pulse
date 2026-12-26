@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.2.0
+
+Your heart, in your hands: hits that count for how hard they are, a breath to calm down, an engineer who looks after you, and a smaller, clearer overlay.
+
+### Added
+- **Breathe.** On a straight with nobody on top of you, take a breath: about a dozen beats fewer in ten seconds, once a minute. From the MFD's PULSE page, a key, or a button of your steering wheel.
+- **Your engineer on the radio** looks after your heart: when you stay in the red, after a big hit, when you are tired, behind the safety car, when the rain comes, and at the flag. About eight lines a race, never the same twice, and he waits if another addon is talking. It is an AI voice, in English; turn it off and only the game's subtitles stay, or turn him off.
+- **Real hits.** The game now tells what you hit and how fast: a touch hardly counts, a wall at speed takes you to the red zone, and the flash comes from the side of the hit. Polystyrene boards, kerbs and bottoming out don't count.
+- **Rain.** A wet track keeps the heart up and tires you more. Your rivals too.
+- **The report draws your heart from start to end,** lap by lap, with its peak and the safety car, and counts your hits.
+- **The heart on the MFD:** heart rate, stamina and BREATHE on PULSE's page.
+- **Any key you like** for the monitor, the effects and the breath: keyboard, mouse or pad, and one button of a steering wheel. The keys you had picked stay.
+
+### Changed
+- **A new monitor, card and report, drawn from scratch:** the card takes half the screen it took and the monitor a third less, with bigger letters. Rivals go by their surname.
+- Contact with another car counts for how hard it was, not the same jolt every time.
+- The keys only act on track, where you see what they do. Switching the effects off or on now says so.
+- Settings in sections, and the ones that depend on another only show when they matter.
+- **Needs Swofty Launcher 1.13.51 or later.**
+
+### Fixed
+- **A made-up report after the highlights.** Watching a race's highlights counted as another race, and PULSE closed it with a second report. The highlights are left alone now.
+- **A flashback left its peak in the report.** What a flashback takes back is gone from the peak, the hits and the line too, also when it goes back slowly.
+- **Going back to the garage could look like a flashback** and take spikes back.
+- **NO SIGNAL stood frozen.** Its light blinks and its line moves again.
+- **A race picked up from a mid-session save** was taken for the grid until the flag: no fights and the nerves of the start.
+
 ## 0.1.1
 - **The monitor and the card are in the game's HUD editor** (the launcher's HUD slots, 1.10.21): move them, resize them, change their opacity or switch them off there like any other part of the HUD, and the game keeps where you put them. While the editor is open both show a preview. The Monitor and Monitor size settings are gone; the monitor key still shows and hides it.
 - The monitor and the card only show while the game shows its race HUD: not in replays, cutscenes, photo mode or menus.

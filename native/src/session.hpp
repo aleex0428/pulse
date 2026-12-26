@@ -15,7 +15,12 @@
 #include <swofty/mixin.hpp>
 #include <swofty/telemetry.hpp>
 
+#include "breath.hpp"
+#include "engineer.hpp"
 #include "heart.hpp"
+#include "impacts.hpp"
+#include "playback.hpp"
+#include "trace.hpp"
 
 #include <algorithm>
 #include <array>
@@ -52,6 +57,7 @@ struct Settings {
     bool tunnel = true, heartbeat = true, gforce = true, impact = true, fatigue = true;
     bool tv = true;         // the DRIVER BIOMETRICS card
     bool report = true;     // the PULSE REPORT at the end of a session
+    bool engineer = true;   // 0.2.0: the engineer's lines about your heart
     bool diagnostics = true; // the probe lines in the log
 };
 
@@ -70,8 +76,11 @@ struct FxData {
     float time = 0;     // 36: session seconds
     float grain = 0;    // 40: fatigue's grain, 0..1
     float dim = 0;      // 44: fatigue's dimming, 0..1
+    float hit_x = 0;    // 48: 0.2.0: the side the flash comes from, -1 (left) .. +1 (right); 0 and 0: every edge
+    float hit_y = 0;    // 52: -1 (behind, the bottom) .. +1 (ahead, the top)
+    float pad[2] = {};
 };
-static_assert(sizeof(FxData) == 48, "fx/pulse.hlsl reads 48 bytes");
+static_assert(sizeof(FxData) == 64, "fx/pulse.hlsl reads 64 bytes");
 
 // A G reading on this side of zero darkens the right edge. The game's sign of g_lat is checked by the probe lines
 // ("g lat"); flip this if the greyout shows on the inside of the corners.
@@ -115,6 +124,8 @@ struct Report {
     float seconds = 0;                  // counted
     float stamina = 1;                  // 1 - fatigue
     int spikes = 0;
+    int hits = 0;                       // 0.2.0: knocks and crashes, not the touches
+    std::vector<TracePoint> trace;      // 0.2.0: your heart from start to end
     double opened = 0;                  // the wall clock when it came up
     float paused_for = 0;               // seconds of pause since
 };
@@ -134,6 +145,10 @@ struct View {
     float phase_beat = 0;   // the beat (0 = the R spike), for the ECG trace
     float clock = 0;        // session seconds, for the trace's sweep
     Cause cause = Cause::none;
+    bool breathing = false; // 0.2.0: a breath is being taken
+    float breath = 0;       // how much of it is done, 0..1
+    Breath::Answer breath_no = Breath::Answer::ok; // the last one refused, for a couple of seconds
+    float breath_wait = 0;  // seconds until the next one
     std::string subject;    // "YOU" or the watched car's label
     Card card;
     Report report;
@@ -175,6 +190,42 @@ inline std::string team_of_badge(std::string key)
     return key;
 }
 
+// Capitals, the accented letters of Latin names too (UTF-8, up to U+017F).
+inline std::string upper(std::string s)
+{
+    for (size_t i = 0; i < s.size(); i++) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c < 0x80) {
+            s[i] = char(std::toupper(c));
+        } else if ((c == 0xC3 || c == 0xC4 || c == 0xC5) && i + 1 < s.size()) {
+            const uint32_t cp = uint32_t(c & 0x1F) << 6 | (static_cast<unsigned char>(s[i + 1]) & 0x3F);
+            uint32_t to = cp;
+            if (cp >= 0xE0 && cp <= 0xFE && cp != 0xF7)
+                to = cp - 0x20;
+            else if ((cp >= 0x100 && cp <= 0x137 && cp != 0x131) || (cp >= 0x14A && cp <= 0x177))
+                to = cp & ~1u;
+            else if ((cp >= 0x139 && cp <= 0x148) || (cp >= 0x179 && cp <= 0x17E))
+                to = cp & 1 ? cp : cp - 1;
+            s[i] = char(0xC0 | to >> 6);
+            s[i + 1] = char(0x80 | (to & 0x3F));
+            i++;
+        }
+    }
+    return s;
+}
+
+// "MAX VERSTAPPEN" -> "VERSTAPPEN", "NYCK DE VRIES" -> "DE VRIES", "ANDREA KIMI ANTONELLI" -> "ANTONELLI": what a
+// broadcast shows, and what fits.
+inline std::string surname(const std::string &full)
+{
+    const size_t first = full.find(' ');
+    if (first == std::string::npos || first + 1 >= full.size())
+        return full;
+    const std::string rest = full.substr(first + 1);
+    const size_t last = rest.rfind(' ');
+    return rest.size() > 12 && last != std::string::npos && last + 1 < rest.size() ? rest.substr(last + 1) : rest;
+}
+
 inline double steady_seconds()
 {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -187,7 +238,16 @@ public:
 
     void configure(const Settings &s) { set_ = s; }
     const Settings &settings() const { return set_; }
+    void set_fx_off(bool off) { fx_off_ = off; } // 0.2.0: the effects' key
     void set_sink(Sink sink) { sink_ = std::move(sink); }
+    // 0.2.0: what the engineer says; false: the radio refused it
+    using Talk = std::function<bool(const char *)>;
+    void set_talk(Talk talk) { talk_ = std::move(talk); }
+    void not_said() { engineer_.not_said(); } // another addon's line took its place
+    // somebody else is on the radio for this long: the engineer waits
+    void radio_busy(float seconds) { quiet_ = std::max(quiet_, seconds); }
+    // the contacts with the world, put here from the game's physics threads
+    ContactBox &contacts() { return contacts_; }
     void set_clock(WallClock clock) { now_ = clock ? clock : steady_seconds; }
 
     // session.start: every heart starts again once the live state says what kind of session it is; the last
@@ -235,7 +295,9 @@ public:
                         hearts_[player_].fatigue, s.spikes);
         }
         flush_flashback(true);
-        if (reason != 1)
+        if (playback_.on())
+            swofty::log("[pulse] the highlights are over: no report");
+        else if (reason != 1)
             make_report("the session ended");
         close("session.end");
     }
@@ -261,25 +323,63 @@ public:
         if (set_.diagnostics && (va == player_ || vb == player_))
             swofty::log("[pulse] collision: cars %d and %d (you are %d%s)", va, vb, player_,
                         driving_ ? "" : ", watching another car");
-        for (int v : {va, vb}) {
-            // the game sends a message for every touch of a scrape: one incident is 3 s of them
-            if (!in_play(v) || clock_ - last_hit_[v] < 3.0f)
-                continue;
-            last_hit_[v] = clock_;
-            add_spike(v, 0.6f, Cause::contact);
-            if (v == player_ && mine) {
-                float speed = car_ok_[v] ? cars_[v].speed : 0;
-                impact_ = speed > 25 ? 1.0f : 0.6f;
-                impact_flash_ = impact_;
-                impact_age_ = 0;
-                int other = v == va ? vb : va;
-                if (in_play(other)) {
-                    pending_contact_ = other;
-                    contact_at_ = clock_;
+        // 0.2.0: how hard: the speed the two cars closed at, from where they were on the last frame
+        Hit level = Hit::knock; // not told
+        float dx = 0, dz = 0, closing = -1;
+        if (seen_car(va) && seen_car(vb) && has_world(va) && has_world(vb)) {
+            const live::Car &x = cars_[va], &y = cars_[vb];
+            dx = y.world_pos[0] - x.world_pos[0], dz = y.world_pos[2] - x.world_pos[2];
+            const float rx = x.world_vel[0] - y.world_vel[0], rz = x.world_vel[2] - y.world_vel[2];
+            const float d = std::hypot(dx, dz), all = std::hypot(rx, rz);
+            if (d > 0.1f && d < 30) {
+                dx /= d, dz /= d;
+                closing = std::max(rx * dx + rz * dz, 0.4f * all);
+                // the message can come a few frames after the touch, with the speeds already gone
+                const Before &p = before_[va], &q = before_[vb];
+                if (p.ok && q.ok) {
+                    const float ox = p.vx - q.vx, oz = p.vz - q.vz;
+                    closing = std::max({closing, ox * dx + oz * dz, 0.4f * std::hypot(ox, oz)});
                 }
+                level = car_hit(closing);
+            } else
+                dx = dz = 0;
+        }
+        if (set_.diagnostics && (va == player_ || vb == player_))
+            swofty::log("[pulse] hit: a car, %s, closing at %.1f m/s", hit_name(level), closing);
+        for (int v : {va, vb})
+            if (v >= 0 && v < kCars) {
+                const float to = v == va ? 1.0f : -1.0f;
+                take_hit(v, level, to * dx, to * dz, before_[v].ok ? before_[v].vx : 0, before_[v].ok ? before_[v].vz : 0, Cause::contact);
             }
+        const int other = va == player_ ? vb : va;
+        if (mine && clock_ - contact_at_ > 3 && in_play(player_) && in_play(other)) {
+            pending_contact_ = other;
+            contact_at_ = clock_;
         }
     }
+
+    // 0.2.0: the driver asks for a breath
+    Breath::Answer breathe()
+    {
+        Breath::Now n;
+        const bool on = (phase_ == Phase::session || phase_ == Phase::attempt) && !paused_ && !playback_.on() && driving_ &&
+                        seen_car(player_) && seen_[player_];
+        if (on) {
+            const live::Car &c = cars_[player_];
+            n.driving = running(player_) || live::in_pit(c);
+            n.g_lat = live::has(c, SWOFTY_LIVE_HAVE_G) ? c.g_lat : 0;
+            n.brake = live::has(c, SWOFTY_LIVE_HAVE_PEDALS) ? c.brake : 0;
+            n.ahead_s = ahead_s_[player_];
+            n.behind_s = behind_s_[player_];
+        }
+        const Breath::Answer a = breath_.ask(n);
+        if (set_.diagnostics) {
+            static constexpr const char *kSaid[] = {"yes", "not in a corner or braking", "a car on top of you", "too soon", "not now"};
+            swofty::log("[pulse] breathe: %s", kSaid[int(a)]);
+        }
+        return a;
+    }
+    const Breath &breath() const { return breath_; }
 
     // a passed b (the bus's car ids). In a race only, after lights out. A pair counts once in kPairWindow, and the
     // place given back within it takes both spikes back: the game's classification flickers when two cars run side
@@ -359,6 +459,8 @@ public:
             seen_.fill(false);
             progress_ = -1;
         }
+        if (watch_playback(*session, dt, paused))
+            return;
         int player = (session->have & SWOFTY_LIVE_SHAVE_PLAYER) ? session->player : -1;
         if (player != player_)
             progress_ = -1;
@@ -383,13 +485,22 @@ public:
             return;
         }
         clock_ += dt;
+        quiet_ = std::max(0.0f, quiet_ - dt);
+        breath_.step(dt);
+        watch_rain(dt);
+        take_contacts(dt); // before the cars are read again: they still have the speed they came with
         impact_age_ = std::min(impact_age_ + dt, 99.0f);
         ai_clock_ += dt;
         bool ai_tick = ai_clock_ >= 0.1f;
         float ai_dt = ai_clock_;
         if (ai_tick)
             ai_clock_ = 0;
-        read_cars(ai_tick, subject);
+        read_cars();
+        rise_hits();
+        if (player_ >= 0 && car_ok_[player_] && has_world(player_) && live::has(cars_[player_], SWOFTY_LIVE_HAVE_G))
+            handed_.step(cars_[player_].world_vel[0], cars_[player_].world_vel[2], cars_[player_].g_lat, dt);
+        else
+            handed_.lost();
         float track = (session->have & SWOFTY_LIVE_SHAVE_TRACK_LENGTH) ? session->track_length_m : 0;
         int sc = (session->have & SWOFTY_LIVE_SHAVE_SAFETY_CAR) && session->safety_car != 0xff ? session->safety_car : 0;
         bool red = (session->have & SWOFTY_LIVE_SHAVE_RED_FLAG) && session->red_flag == 1;
@@ -399,6 +510,7 @@ public:
         int racers = int(session->racers);
         if (probe_first_ && set_.diagnostics)
             probe_start(*session, track);
+        join_late(sc, dt);
         watch_rewind(track);
         flush_flashback(false);
 
@@ -427,10 +539,11 @@ public:
                 record(v, 0.4f, hearts_[v].spike_cause);
         }
         if (player_ >= 0 && seen_[player_])
-            after_player_update();
+            after_player_update(dt);
         update_card(dt);
+        engineer_step(*session, dt);
         publish_view(subject, false);
-        publish_fx(set_.effects && driving_ && car_ok_[player_] && seen_[player_], dt);
+        publish_fx(set_.effects && !fx_off_ && driving_ && car_ok_[player_] && seen_[player_], dt);
         if (set_.diagnostics)
             probe_tick(sc, red);
     }
@@ -491,8 +604,48 @@ private:
         bool cancelled = false;
     };
 
+    struct HitRec {
+        float progress = -1;
+        Hit level = Hit::none;
+        bool more = false; // the same incident as the one before, harder
+    };
+    struct Before {
+        float age = 0, vx = 0, vz = 0;
+        bool ok = false;
+    };
+    struct PeakRec {
+        float progress = -1, bpm = 0;
+        Cause cause = Cause::none;
+        std::string where;
+    };
+    // a contact with the world, while the car's speed tells how much of it there was
+    struct Rising {
+        float left = 0, for_ = 0, vx = 0, vz = 0;
+        WallContact c;
+        bool world = false;
+    };
+
     Settings set_;
     Sink sink_;
+    Talk talk_;
+    Playback playback_;
+    ContactBox contacts_;
+    Handedness handed_;
+    Breath breath_;
+    Engineer engineer_;
+    Trace trace_;
+    std::vector<HitRec> hits_;
+    std::vector<PeakRec> peaks_;
+    std::array<Rising, SWOFTY_LIVE_MAX_CARS> rising_{};
+    std::array<Hit, SWOFTY_LIVE_MAX_CARS> last_level_{};
+    std::array<Before, SWOFTY_LIVE_MAX_CARS> before_{}, waiting_{};
+    std::array<float, SWOFTY_LIVE_MAX_CARS> in_play_at_{};
+    static constexpr float kRises = 0.25f;
+    float top_progress_ = -1, top_at_ = 0; // the furthest your car got in the last two seconds
+    float late_for_ = 0;
+    Side side_;            // where the last impact came from
+    float wet_ = 0, wet_said_ = 0, quiet_ = 0;
+    bool fx_off_ = false, wet_known_ = false;
     WallClock now_ = steady_seconds;
     Phase phase_ = Phase::idle;
     Kind kind_ = Kind::race;
@@ -559,6 +712,11 @@ private:
         phase_ = Phase::session;
         kind_known_ = false;
         clock_ = 0;
+        playback_.reset();
+        wet_ = 0;
+        wet_known_ = false;
+        wet_said_ = 0;
+        quiet_ = 0;
         seen_.fill(false);
         car_ok_.fill(false);
         last_warnings_.fill(-1);
@@ -582,6 +740,21 @@ private:
         last_hit_.fill(-100);
         impact_age_ = 99;
         impact_ = impact_flash_ = 0;
+        side_ = {};
+        contacts_.clear();
+        rising_.fill(Rising{});
+        before_.fill(Before{});
+        waiting_.fill(Before{});
+        in_play_at_.fill(-100);
+        top_progress_ = -1;
+        late_for_ = 0;
+        last_level_.fill(Hit::none);
+        contact_at_ = -100;
+        hits_.clear();
+        peaks_.clear();
+        trace_.clear();
+        breath_.reset();
+        engineer_.reset(uint32_t(uint64_t(now_() * 1000)));
         g_lat_ = g_long_ = g_brake_ = tunnel_s_ = 0;
         battle_time_ = 0;
         battle_rival_ = -1;
@@ -677,6 +850,225 @@ private:
         return s == 0 || s == 2;
     }
 
+    bool seen_car(int v) const { return v >= 0 && v < kCars && car_ok_[v]; }
+    bool has_world(int v) const { return live::has(cars_[v], SWOFTY_LIVE_HAVE_WORLD); }
+
+    // ---- 0.2.0: the highlights, the rain, the hits, the engineer ----
+
+    // Each frame: is this the highlights or a saved replay? Then nobody drives: no hearts, no monitor, no report. A saved
+    // session picked up again comes up as a replay too, until somebody drives it. True: nothing more to do.
+    bool watch_playback(const live::Session &s, float dt, bool paused)
+    {
+        const auto shown = live::hud_visible(s);
+        if (!shown || paused)
+            return playback_.on();
+        const bool was = playback_.on();
+        playback_.step(dt, *shown, (live::hud_hidden_by(s) & SWOFTY_LIVE_HUD_REPLAY) != 0);
+        if (playback_.on() && !was)
+            swofty::log("[pulse] the highlights or a replay: the heart rests");
+        if (was && !playback_.on())
+            swofty::log("[pulse] the replay goes on as a session to drive");
+        if (playback_.on() != was) {
+            seen_.fill(false);
+            clear_counts();
+        }
+        if (!playback_.on())
+            return false;
+        contacts_.clear();
+        {
+            std::lock_guard lock(view_mutex_);
+            view_.live = view_.signal = false;
+            view_.card = Card{};
+        }
+        publish_fx(false, 0);
+        return true;
+    }
+
+    // A race that was under way before we saw its lights (a saved one, picked up again): it is no grid.
+    void join_late(int sc, float dt)
+    {
+        if (kind_ != Kind::race || phase_ != Phase::session || sc != 0 || !seen_car(player_) || cars_[player_].lap < 1 ||
+            !live::has(cars_[player_], SWOFTY_LIVE_HAVE_PROGRESS) || cars_[player_].speed < 20) {
+            late_for_ = 0;
+            return;
+        }
+        if ((late_for_ += dt) < 1) // a frame or two of the session before is not it
+            return;
+        phase_ = Phase::attempt;
+        race_clock_ = clock_ - 60;
+        for (int v = 0; v < kCars; v++)
+            if (seen_[v])
+                hearts_[v].since_start = 60;
+        swofty::log("[pulse] a race already under way (lap %d)", cars_[player_].lap + 1);
+    }
+
+    // The water on the track, eased over about 20 s: under a tenth it drives dry, from 0.6 it is wet all over.
+    void watch_rain(float dt)
+    {
+        const auto w = live::weather();
+        if (!w || !(w->have & SWOFTY_LIVE_WEATHER_HAVE_TRACK_WETNESS))
+            return;
+        const float water = std::isfinite(w->track_wetness) ? std::clamp(w->track_wetness, 0.0f, 1.0f) : 0.0f;
+        const float to = std::clamp((water - 0.1f) / 0.5f, 0.0f, 1.0f);
+        wet_ += (to - wet_) * (wet_known_ ? 1 - std::exp(-dt / 20.0f) : 1.0f); // a session that starts wet is wet
+        wet_known_ = true;
+        if (to == 0 && wet_ < 0.005f)
+            wet_ = 0;
+        if (set_.diagnostics && std::fabs(wet_ - wet_said_) >= 0.25f) {
+            wet_said_ = wet_;
+            swofty::log("[pulse] the track: %.0f %% water, it drives %.0f %% wet", water * 100, wet_ * 100);
+        }
+    }
+
+    // A hit on car v, from (dx, dz) (0 and 0: not told). One incident is 3 s of contacts: a harder one in it only adds the
+    // difference. (vx, vz): the car's velocity as it came to it.
+    void take_hit(int v, Hit level, float dx, float dz, float vx, float vz, Cause cause)
+    {
+        // the hit that ends a race can come with the car already out of it
+        if (level == Hit::none || v < 0 || v >= kCars || !seen_[v] || !car_ok_[v] || clock_ - in_play_at_[v] > 0.15f)
+            return;
+        const bool same = clock_ - last_hit_[v] < 3.0f;
+        const Hit before = same ? last_level_[v] : Hit::none;
+        if (level <= before)
+            return;
+        if (!same)
+            last_hit_[v] = clock_;
+        last_level_[v] = level;
+        add_spike(v, hit_spike(level) - hit_spike(before), cause);
+        if (level >= Hit::knock)
+            hearts_[v].moment_cooldown = std::max(hearts_[v].moment_cooldown, 3.0f); // it is not a spin as well
+        if (v != player_ || !driving_)
+            return;
+        hits_.push_back({progress_, level, same && !hits_.empty()});
+        impact_ = hit_blur(level);
+        impact_flash_ = hit_flash(level);
+        impact_age_ = 0;
+        side_ = dx != 0 || dz != 0 ? side_of_hit(dx, dz, vx, vz, handed_.sign(), kGSideSign) : Side{};
+        spikes_seen_ = hearts_[v].stats.spikes;
+        if (level == Hit::crash)
+            engineer_.hit();
+    }
+
+    // The contacts with the world since the last frame. The speed into it says how hard it could be; how much of the car's
+    // own speed goes in the next moments says how hard it was: a polystyrene board at 300 km/h takes nothing.
+    void take_contacts(float dt)
+    {
+        for (int v = 0; v < kCars; v++) {
+            Rising &r = rising_[v];
+            r.left = std::max(0.0f, r.left - dt);
+            r.for_ += dt;
+            if (in_play(v))
+                in_play_at_[v] = clock_;
+            // the velocity of a moment ago, for what is told late
+            if (car_ok_[v] && has_world(v)) {
+                Before &b = before_[v], &w = waiting_[v];
+                if ((w.age += dt) >= 0.1f || !b.ok) {
+                    b = w.ok ? w : Before{0, cars_[v].world_vel[0], cars_[v].world_vel[2], true};
+                    w = {0, cars_[v].world_vel[0], cars_[v].world_vel[2], true};
+                }
+            } else
+                before_[v] = waiting_[v] = Before{};
+            WallContact c;
+            if (!contacts_.take(uint32_t(v), &c) || clock_ - in_play_at_[v] > 0.15f)
+                continue;
+            // the same wall again: the loss still counts from the first touch. Another one, and harder: that one now
+            if (r.left > 0 && c.dx * r.c.dx + c.dz * r.c.dz > 0.7f) {
+                r.c.closing = std::max(r.c.closing, c.closing);
+                continue;
+            }
+            if (r.left > 0 && c.closing < r.c.closing)
+                continue;
+            r.left = kRises;
+            r.for_ = 0;
+            r.c = c;
+            r.world = has_world(v);
+            r.vx = cars_[v].world_vel[0], r.vz = cars_[v].world_vel[2];
+        }
+    }
+    void rise_hits()
+    {
+        for (int v = 0; v < kCars; v++) {
+            const Rising &r = rising_[v];
+            if (r.left <= 0 || !car_ok_[v])
+                continue;
+            float speed = r.c.closing;
+            if (r.world && has_world(v)) {
+                const float lost = -((cars_[v].world_vel[0] - r.vx) * r.c.dx + (cars_[v].world_vel[2] - r.vz) * r.c.dz);
+                const float came = std::hypot(r.vx, r.vz), along = came > 1 ? (r.vx * r.c.dx + r.vz * r.c.dz) / came : 0;
+                const bool braking = !live::has(cars_[v], SWOFTY_LIVE_HAVE_PEDALS) || cars_[v].brake > 0.05f;
+                speed = std::min(speed, std::max(lost - own_loss(r.for_ + 0.02f, came, braking, along), 0.0f) * 1.2f);
+            }
+            const Hit level = wall_hit(speed), was = last_level_[v];
+            const float at = last_hit_[v];
+            take_hit(v, level, r.c.dx, r.c.dz, r.vx, r.vz, Cause::wall);
+            if (v == player_ && set_.diagnostics && (last_level_[v] != was || last_hit_[v] != at)) {
+                const uint32_t m = r.c.material;
+                swofty::log("[pulse] hit: the world (%c%c%c%c), %s, %.1f m/s into it, %.1f lost, side %+.1f %+.1f", letter(m), letter(m >> 8),
+                            letter(m >> 16), letter(m >> 24), hit_name(level), r.c.closing, speed, side_.x, side_.y);
+            }
+        }
+    }
+    static char letter(uint32_t c)
+    {
+        c &= 0xFF;
+        return c >= 33 && c < 127 ? char(c) : '.';
+    }
+
+    // A flashback: what the report keeps goes back too.
+    void rewind_report(float to)
+    {
+        trace_.back_to(to);
+        bool crash = false;
+        while (!hits_.empty() && hits_.back().progress > to) {
+            crash = crash || hits_.back().level == Hit::crash;
+            hits_.pop_back();
+        }
+        if (crash)
+            engineer_.unhit();
+        const size_t had = peaks_.size();
+        while (!peaks_.empty() && peaks_.back().progress > to)
+            peaks_.pop_back();
+        if (player_ < 0 || !seen_[player_])
+            return;
+        // the heart as it was there, or the peak that never happened would come straight back
+        Heart &h = hearts_[player_];
+        if (trace_.last() > 0)
+            h.bpm = std::min(h.bpm, trace_.last());
+        if (peaks_.size() == had)
+            return;
+        const PeakRec p = peaks_.empty() ? PeakRec{} : peaks_.back();
+        h.stats.peak = last_peak_ = p.bpm;
+        h.stats.peak_cause = p.cause;
+        peak_where_ = p.where;
+    }
+
+    void engineer_step(const live::Session &s, float dt)
+    {
+        if (!set_.engineer || !talk_ || !driving_ || player_ < 0 || !seen_[player_] || !car_ok_[player_])
+            return;
+        if (kind_ != Kind::race && kind_ != Kind::qualifying)
+            return;
+        const live::Car &c = cars_[player_];
+        const Heart &h = hearts_[player_];
+        Engineer::Now n;
+        n.race = kind_ == Kind::race;
+        n.grid = n.race && phase_ == Phase::session;
+        n.racing = running(player_) && (!n.race || phase_ == Phase::attempt);
+        n.finished = c.result_status == 3;
+        n.neutral = red_ ? 3 : sc_ == 2 ? 2 : sc_ != 0 ? 1 : 0;
+        n.breathing = breath_.on();
+        n.bpm = h.bpm;
+        n.fatigue = h.fatigue;
+        n.wet = wet_;
+        n.behind_s = behind_s_[player_];
+        if ((s.have & SWOFTY_LIVE_SHAVE_TOTAL_LAPS) && s.total_laps > 0 && live::has(c, SWOFTY_LIVE_HAVE_PROGRESS))
+            n.laps_left = int(s.total_laps) - c.lap - 1, n.late = (c.lap + 1) * 2 > int(s.total_laps);
+        n.score = composure(h.stats);
+        n.quiet = quiet_ > 0 || live::hud_visible(s) == false;
+        if (const char *line = engineer_.step(dt, n); line && !talk_(line))
+            engineer_.not_said();
+    }
+
     // ---- the bus's car ids ----
 
     // The events carry the core's car ids: the docs call them participant indices, the live state counts vehicle
@@ -713,12 +1105,9 @@ private:
     {
         // 0.1.1: the launcher's own name for the car's driver first: no matching by place needed
         if (auto name = live::driver_name(uint32_t(v)); name && !name->empty()) {
-            std::string up = *name;
-            for (char &ch : up)
-                ch = char(std::toupper(static_cast<unsigned char>(ch)));
             if (why)
                 *why = "the launcher's driver name";
-            return up;
+            return surname(upper(*name));
         }
         if (car_ok_[v] && cars_[v].position > 0) {
             for (uint32_t i = 0; i < 24; i++) {
@@ -732,9 +1121,7 @@ private:
                     if (d > 60)
                         continue;
                 }
-                std::string name(p.name, strnlen(p.name, sizeof p.name));
-                for (char &ch : name)
-                    ch = char(std::toupper(static_cast<unsigned char>(ch)));
+                const std::string name = surname(upper(std::string(p.name, strnlen(p.name, sizeof p.name))));
                 if (why)
                     *why = "UDP name, matched by place";
                 return name;
@@ -800,14 +1187,21 @@ private:
     {
         int v = player_ >= 0 && car_ok_[player_] ? player_ : subject_;
         if (v < 0 || !car_ok_[v] || track <= 0 || !live::has(cars_[v], SWOFTY_LIVE_HAVE_PROGRESS)) {
-            progress_ = -1;
+            progress_ = top_progress_ = -1;
             return;
         }
         float prog = float(cars_[v].lap) * track + cars_[v].lap_m;
-        if (progress_ >= 0) {
-            float back = progress_ - prog;
-            if (back > 30 && back < std::min(1500.0f, track * 0.6f))
-                flashback(prog, back);
+        // Back from the furthest point of the last two seconds, so the small steps of a slow corner add up; once it is
+        // rewinding every step counts. In the pit lane the car is only being put back in its garage.
+        const bool on = clock_ - fb_last_ < 1.5f && fb_steps_ > 0;
+        const float back = top_progress_ - prog;
+        if (progress_ >= 0 && top_progress_ >= 0 && back > (on ? 3.0f : 30.0f) && back < std::min(1500.0f, track * 0.6f) && !live::in_pit(cars_[v])) {
+            flashback(prog, back);
+            top_progress_ = prog;
+            top_at_ = clock_;
+        } else if (prog >= top_progress_ || clock_ - top_at_ > 2 || back >= 1500) {
+            top_progress_ = prog;
+            top_at_ = clock_;
         }
         progress_ = prog;
     }
@@ -841,6 +1235,14 @@ private:
         pending_contact_ = -1;
         battle_time_ = 0;
         pairs_.clear();
+        // the next hit is a new one, even the same wall a second later
+        contacts_.clear();
+        rising_.fill(Rising{});
+        before_.fill(Before{});
+        waiting_.fill(Before{});
+        last_hit_.fill(-100);
+        last_level_.fill(Hit::none);
+        rewind_report(to + 5);
         quiet_until_ = clock_ + 2.0f;
         {
             std::lock_guard lock(view_mutex_);
@@ -854,12 +1256,11 @@ private:
 
     // ---- reading the cars ----
 
-    // every car on the AI's 10 Hz tick; your car and the watched one every frame
-    void read_cars(bool all, int subject)
+    // Every car every frame (a copy of the launcher's snapshot): a hit needs the speed each came with. The other cars'
+    // hearts still go at 10 Hz.
+    void read_cars()
     {
         for (int v = 0; v < kCars; v++) {
-            if (!all && v != player_ && v != subject)
-                continue;
             auto c = live::car(uint32_t(v));
             car_ok_[v] = c && live::is_racer(*c) && live::has(*c, SWOFTY_LIVE_HAVE_SPEED);
             if (car_ok_[v]) {
@@ -949,6 +1350,11 @@ private:
         in.safety_car = sc;
         in.red_flag = red;
         in.formation = kind_ == Kind::race && phase_ == Phase::session;
+        in.wet = wet_;
+        if (v == player_) {
+            in.breath = Breath::kBpm * breath_.calm();
+            in.breathing = breath_.on();
+        }
         return in;
     }
 
@@ -979,18 +1385,23 @@ private:
         return b;
     }
 
-    void after_player_update()
+    void after_player_update(float dt)
     {
         Heart &h = hearts_[player_];
         const live::Car &c = cars_[player_];
         if (h.stats.peak > last_peak_ + 0.5f) {
             last_peak_ = h.stats.peak;
             peak_where_ = where_of(c);
+            peaks_.push_back({progress_, h.stats.peak, h.stats.peak_cause, peak_where_});
         }
+        // 0.2.0: the report's line, while you run
+        if (running(player_) && (kind_ != Kind::race || phase_ == Phase::attempt))
+            trace_.step(dt, h.bpm, c.lap + 1, progress_, red_ ? 2 : sc_ != 0 ? 1 : 0);
         // a moment (spin, off, a hit the bus did not report): the blur without the flash
         if (h.stats.spikes != spikes_seen_) {
             if (h.stats.spikes > spikes_seen_ && h.spike_cause == Cause::moment && impact_age_ > 1.0f && driving_) {
                 impact_ = 0.45f;
+                side_ = {};
                 impact_flash_ = 0;
                 impact_age_ = 0;
             }
@@ -1126,6 +1537,14 @@ private:
         r.seconds = s.time;
         r.stamina = 1.0f - h.fatigue;
         r.spikes = s.spikes;
+        bool counted = false;
+        for (const HitRec &x : hits_) {
+            counted = counted && x.more;
+            if (x.level >= Hit::knock && !counted)
+                counted = true, r.hits++;
+        }
+        trace_.finish(cars_[player_].lap + 1, progress_);
+        r.trace = trace_.points();
         r.opened = now_();
         if (set_.diagnostics)
             swofty::log("[pulse] report (%s): zone control %d, peak %.0f", why, r.score, r.peak);
@@ -1160,6 +1579,10 @@ private:
         view_.phase_beat = h.phase;
         view_.clock = clock_;
         view_.cause = h.cause;
+        view_.breathing = driving_ && breath_.on();
+        view_.breath = breath_.done();
+        view_.breath_no = driving_ ? breath_.refused() : Breath::Answer::ok;
+        view_.breath_wait = breath_.wait();
     }
 
     static float ease(float dt, float tau) { return tau <= 0 ? 1.0f : 1.0f - std::exp(-dt / tau); }
@@ -1213,6 +1636,8 @@ private:
                 f.flash = impact_flash_ * std::max(0.0f, 1.0f - impact_age_ / 0.16f) * k * soft;
                 float left = std::max(0.0f, 1.0f - impact_age_ / 1.1f);
                 f.blur = impact_ * left * left * k * soft;
+                if (f.flash > 0)
+                    f.hit_x = side_.x, f.hit_y = side_.y;
             }
             const float e = 0.001f;
             bool any = f.tunnel > e || f.beat > e || f.soft > e || f.grain > e || f.dim > e ||
